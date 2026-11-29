@@ -19,6 +19,8 @@ from .durable_witness import WitnessError
 
 PROTOCOL = "biomerte-service-checkpoint/1"
 BLOCK_BYTES = 256 * 1024
+BATCH_BYTES = 4 * BLOCK_BYTES
+BATCH_BLOCKS = 256
 
 
 def chunk_digest(value):
@@ -49,6 +51,26 @@ def chunk_keys(value):
     if len({chunk_digest(key) for key in value}) != len(value):
         raise ValueError("Duplicate controller block digest")
     return value
+
+
+def chunk_batch(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= BATCH_BLOCKS:
+        raise ValueError("Expected a bounded nonempty block batch")
+    blocks, seen, total = [], set(), 0
+    for value in values:
+        block = chunk_payload(value, data=True)
+        total += block["bytes"]
+        if total > BATCH_BYTES or block["digest"] in seen:
+            raise ValueError("Duplicate or oversized block batch")
+        seen.add(block["digest"])
+        blocks.append(block)
+    return blocks
+
+
+def durable_receipt(result, key, size):
+    return (isinstance(result, dict) and result.get("digest") == key
+            and type(result.get("bytes")) is int and result["bytes"] == size
+            and result.get("durable") is True)
 
 
 def checkpoint_identity(value, service_id):
@@ -226,10 +248,14 @@ class CheckpointWorkers:
                                 continue
                             expected_chunk = pending.get("chunk")
                             if pending["operation"] == "checkpoint.chunk.put":
-                                if (type(result.get("bytes")) is not int or
-                                        result.get("digest") != expected_chunk["digest"] or
-                                        result.get("bytes") != expected_chunk["bytes"] or
-                                        result.get("durable") is not True):
+                                if not durable_receipt(result, expected_chunk["digest"], expected_chunk["bytes"]):
+                                    continue
+                            elif pending["operation"] == "checkpoint.chunk.put_many":
+                                expected = pending["expected_blocks"]
+                                receipts = result.get("receipts")
+                                if (not isinstance(receipts, list) or len(receipts) != len(expected)
+                                        or not all(durable_receipt(ack, key, size)
+                                                   for ack, (key, size) in zip(receipts, expected))):
                                     continue
                             elif pending["operation"] == "checkpoint.chunk.get":
                                 actual_chunk = chunk_payload(result, data=True)
@@ -256,7 +282,8 @@ class CheckpointWorkers:
                         pending["future"].set_exception(ConnectionError("Checkpoint helper disconnected"))
         return socket
 
-    async def rpc(self, worker, operation, service_id, *, binding=None, checkpoint=None, chunk=None, digests=None):
+    async def rpc(self, worker, operation, service_id, *, binding=None, checkpoint=None,
+                  chunk=None, digests=None, blocks=None):
         key = worker_identity(worker)
         link = self.links.get((key[0], service_id))
         if not link or link["key"] != key or not self._current(key, link, service_id):
@@ -269,12 +296,22 @@ class CheckpointWorkers:
         expected = checkpoint_identity(checkpoint, service_id) if checkpoint is not None else None
         self.pending[identity] = dict(link=link, future=future, boot_epoch=epoch,
             binding=binding, checkpoint=expected, operation=operation, service_id=service_id,
-            chunk=chunk, digests=digests)
+            chunk=chunk, digests=digests,
+            expected_blocks=[(item["digest"], item["bytes"]) for item in blocks] if blocks else None)
         try:
-            await link["socket"].send_json(dict(type=operation, id=identity,
+            message = dict(type=operation, id=identity,
                 worker_id=key[0], worker_incarnation=key[1], boot_epoch=epoch,
                 service_id=service_id, binding=binding, checkpoint=checkpoint,
-                chunk=chunk, digests=digests))
+                chunk=chunk, digests=digests)
+            if blocks is None:
+                await link["socket"].send_json(message)
+            else:
+                message["blocks"] = blocks
+                encoded = await asyncio.to_thread(json.dumps, message)
+                if (not self._current(key, link, service_id)
+                        or not self.coordinator.validate_preparation(binding)["valid"]):
+                    raise web.HTTPConflict(text="Checkpoint placement changed before transfer")
+                await link["socket"].send_str(encoded)
             reply = await asyncio.wait_for(future, self.timeout)
             if (epoch != self.coordinator.boot_epoch or not self._current(key, link, service_id) or
                     (binding is not None and
@@ -289,10 +326,14 @@ class CheckpointWorkers:
     async def request(self, request):
         authorize_coordinator(request, self.coordinator)
         try:
-            body = await request.json()
+            operation = request.match_info["operation"]
+            if operation == "chunk-put-many":
+                raw = await request.clone(client_max_size=2 * BATCH_BYTES).read()
+                body = await asyncio.to_thread(json.loads, raw)
+            else:
+                body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("JSON object required")
-            operation = request.match_info["operation"]
             if operation == "replicate":
                 binding = body.get("binding")
                 if not self.coordinator.validate_preparation(binding)["valid"]:
@@ -380,19 +421,22 @@ class CheckpointWorkers:
                 raise ValueError("service_id is required")
             if service_id not in self.coordinator.services:
                 raise web.HTTPNotFound()
-            if operation in ("chunk-put", "chunk-get", "chunk-missing"):
+            if operation in ("chunk-put", "chunk-get", "chunk-missing", "chunk-put-many"):
                 binding = body.get("binding")
                 if (not isinstance(binding, dict) or binding.get("service_id") != service_id or
                         not self.coordinator.validate_preparation(binding)["valid"]):
                     raise web.HTTPConflict(text="Current complete preparation grant required")
-                chunk, digests = None, None
-                if operation == "chunk-missing":
+                chunk, digests, blocks = None, None, None
+                if operation == "chunk-put-many":
+                    blocks = await asyncio.to_thread(chunk_batch, body.get("blocks"))
+                elif operation == "chunk-missing":
                     digests = chunk_keys(body.get("digests"))
                 else:
                     chunk = chunk_payload(body.get("chunk"), data=operation == "chunk-put")
-                reply = await self.rpc(body.get("worker"),
-                    "checkpoint." + operation.replace("-", "."), service_id,
-                    binding=binding, chunk=chunk, digests=digests)
+                wire_op = ("checkpoint.chunk.put_many" if blocks is not None
+                           else "checkpoint." + operation.replace("-", "."))
+                reply = await self.rpc(body.get("worker"), wire_op, service_id,
+                    binding=binding, chunk=chunk, digests=digests, blocks=blocks)
                 return web.json_response(reply, status=reply["status"],
                                          headers={"Cache-Control": "no-store"})
             if operation == "get":
@@ -434,4 +478,4 @@ class CheckpointWorkers:
 
     def mount(self, app):
         app.router.add_get("/service-worker/{worker_id}/connect", self.connect)
-        app.router.add_post("/api/service-checkpoints/{operation:replicate|get|status|chunk-put|chunk-get|chunk-missing}", self.request)
+        app.router.add_post("/api/service-checkpoints/{operation:replicate|get|status|chunk-put-many|chunk-put|chunk-get|chunk-missing}", self.request)
