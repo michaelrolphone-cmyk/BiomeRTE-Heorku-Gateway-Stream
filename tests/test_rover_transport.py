@@ -103,7 +103,14 @@ class ReverseTransportTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual({},self.ingress.lanes);self.assertEqual({},self.outbound.tasks)
  async def test_spider_feed_is_forwarded_separately(self):
   async with self.client.ws_connect(self.public+'/api/live/spider') as spider:
-   self.assertEqual(b'fresh-frame',(await spider.receive(timeout=2)).data)
+   async with self.client.ws_connect(self.public+'/api/live/spider-control') as control:
+    await control.receive(timeout=2)
+    await control.send_str('calibration-read')
+    self.assertEqual('calibration-read',(await control.receive(timeout=2)).data)
+    self.assertEqual(b'fresh-frame',(await spider.receive(timeout=2)).data)
+    await spider.close()
+    await control.send_str('stop')
+    self.assertEqual('stop',(await control.receive(timeout=2)).data)
   async with self.client.get(self.public+'/api/state') as response:
    self.assertEqual(response.status,200)
  async def test_complete_five_megabyte_header_survives_public_reverse_transport(self):
