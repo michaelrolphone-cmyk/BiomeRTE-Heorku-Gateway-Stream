@@ -19,6 +19,8 @@ from .durable_witness import WitnessError
 
 PROTOCOL = "biomerte-service-checkpoint/1"
 BLOCK_BYTES = 256 * 1024
+BATCH_BYTES = 4 * BLOCK_BYTES
+BATCH_BLOCKS = 256
 
 
 def chunk_digest(value):
@@ -51,6 +53,26 @@ def chunk_keys(value):
     return value
 
 
+def chunk_batch(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= BATCH_BLOCKS:
+        raise ValueError("Expected a bounded nonempty block batch")
+    blocks, seen, total = [], set(), 0
+    for value in values:
+        block = chunk_payload(value, data=True)
+        total += block["bytes"]
+        if total > BATCH_BYTES or block["digest"] in seen:
+            raise ValueError("Duplicate or oversized block batch")
+        seen.add(block["digest"])
+        blocks.append(block)
+    return blocks
+
+
+def durable_receipt(result, key, size):
+    return (isinstance(result, dict) and result.get("digest") == key
+            and type(result.get("bytes")) is int and result["bytes"] == size
+            and result.get("durable") is True)
+
+
 def checkpoint_identity(value, service_id):
     if (not isinstance(value, dict) or value.get("service_id") != service_id or
             type(value.get("sequence")) is not int or value["sequence"] < 0 or
@@ -75,6 +97,7 @@ class CheckpointWorkers:
         self.links = {}
         self.pending = {}
         self.closing = set()
+        self.collections = {}
         self.limit = limit
         self.timeout = timeout
         self.heads = {}
@@ -226,10 +249,14 @@ class CheckpointWorkers:
                                 continue
                             expected_chunk = pending.get("chunk")
                             if pending["operation"] == "checkpoint.chunk.put":
-                                if (type(result.get("bytes")) is not int or
-                                        result.get("digest") != expected_chunk["digest"] or
-                                        result.get("bytes") != expected_chunk["bytes"] or
-                                        result.get("durable") is not True):
+                                if not durable_receipt(result, expected_chunk["digest"], expected_chunk["bytes"]):
+                                    continue
+                            elif pending["operation"] == "checkpoint.chunk.put_many":
+                                expected = pending["expected_blocks"]
+                                receipts = result.get("receipts")
+                                if (not isinstance(receipts, list) or len(receipts) != len(expected)
+                                        or not all(durable_receipt(ack, key, size)
+                                                   for ack, (key, size) in zip(receipts, expected))):
                                     continue
                             elif pending["operation"] == "checkpoint.chunk.get":
                                 actual_chunk = chunk_payload(result, data=True)
@@ -256,7 +283,8 @@ class CheckpointWorkers:
                         pending["future"].set_exception(ConnectionError("Checkpoint helper disconnected"))
         return socket
 
-    async def rpc(self, worker, operation, service_id, *, binding=None, checkpoint=None, chunk=None, digests=None):
+    async def rpc(self, worker, operation, service_id, *, binding=None, checkpoint=None,
+                  chunk=None, digests=None, blocks=None):
         key = worker_identity(worker)
         link = self.links.get((key[0], service_id))
         if not link or link["key"] != key or not self._current(key, link, service_id):
@@ -269,12 +297,22 @@ class CheckpointWorkers:
         expected = checkpoint_identity(checkpoint, service_id) if checkpoint is not None else None
         self.pending[identity] = dict(link=link, future=future, boot_epoch=epoch,
             binding=binding, checkpoint=expected, operation=operation, service_id=service_id,
-            chunk=chunk, digests=digests)
+            chunk=chunk, digests=digests,
+            expected_blocks=[(item["digest"], item["bytes"]) for item in blocks] if blocks else None)
         try:
-            await link["socket"].send_json(dict(type=operation, id=identity,
+            message = dict(type=operation, id=identity,
                 worker_id=key[0], worker_incarnation=key[1], boot_epoch=epoch,
                 service_id=service_id, binding=binding, checkpoint=checkpoint,
-                chunk=chunk, digests=digests))
+                chunk=chunk, digests=digests)
+            if blocks is None:
+                await link["socket"].send_json(message)
+            else:
+                message["blocks"] = blocks
+                encoded = await asyncio.to_thread(json.dumps, message)
+                if (not self._current(key, link, service_id)
+                        or not self.coordinator.validate_preparation(binding)["valid"]):
+                    raise web.HTTPConflict(text="Checkpoint placement changed before transfer")
+                await link["socket"].send_str(encoded)
             reply = await asyncio.wait_for(future, self.timeout)
             if (epoch != self.coordinator.boot_epoch or not self._current(key, link, service_id) or
                     (binding is not None and
@@ -289,10 +327,14 @@ class CheckpointWorkers:
     async def request(self, request):
         authorize_coordinator(request, self.coordinator)
         try:
-            body = await request.json()
+            operation = request.match_info["operation"]
+            if operation == "chunk-put-many":
+                raw = await request.clone(client_max_size=2 * BATCH_BYTES).read()
+                body = await asyncio.to_thread(json.loads, raw)
+            else:
+                body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("JSON object required")
-            operation = request.match_info["operation"]
             if operation == "replicate":
                 binding = body.get("binding")
                 if not self.coordinator.validate_preparation(binding)["valid"]:
@@ -365,12 +407,8 @@ class CheckpointWorkers:
                 if package and package.get("payload", {}).get("state", {}).get("format") == "biomerte-controller-state/1":
                     # This authenticated notification only permits local payload
                     # GC after head publication. It is not another commit vote.
-                    await asyncio.gather(*(self.rpc(target, "checkpoint.published", service_id,
-                        binding=binding, checkpoint=identity) for target in targets),
-                        return_exceptions=True)
-                    if (self.coordinator.boot_epoch != self.head_epoch or
-                            not self.coordinator.validate_preparation(binding)["valid"]):
-                        raise web.HTTPServiceUnavailable(text="Checkpoint publication epoch changed")
+                    for target in targets:
+                        self.collect_after_publication(target, binding, identity)
                 return web.json_response(dict(protocol=PROTOCOL, binding=binding,
                     checkpoint=identity, head=self.heads[service_id], acknowledgements=acknowledgements,
                     owner_only_witness_reference=self.durable_witness is not None),
@@ -380,19 +418,22 @@ class CheckpointWorkers:
                 raise ValueError("service_id is required")
             if service_id not in self.coordinator.services:
                 raise web.HTTPNotFound()
-            if operation in ("chunk-put", "chunk-get", "chunk-missing"):
+            if operation in ("chunk-put", "chunk-get", "chunk-missing", "chunk-put-many"):
                 binding = body.get("binding")
                 if (not isinstance(binding, dict) or binding.get("service_id") != service_id or
                         not self.coordinator.validate_preparation(binding)["valid"]):
                     raise web.HTTPConflict(text="Current complete preparation grant required")
-                chunk, digests = None, None
-                if operation == "chunk-missing":
+                chunk, digests, blocks = None, None, None
+                if operation == "chunk-put-many":
+                    blocks = await asyncio.to_thread(chunk_batch, body.get("blocks"))
+                elif operation == "chunk-missing":
                     digests = chunk_keys(body.get("digests"))
                 else:
                     chunk = chunk_payload(body.get("chunk"), data=operation == "chunk-put")
-                reply = await self.rpc(body.get("worker"),
-                    "checkpoint." + operation.replace("-", "."), service_id,
-                    binding=binding, chunk=chunk, digests=digests)
+                wire_op = ("checkpoint.chunk.put_many" if blocks is not None
+                           else "checkpoint." + operation.replace("-", "."))
+                reply = await self.rpc(body.get("worker"), wire_op, service_id,
+                    binding=binding, chunk=chunk, digests=digests, blocks=blocks)
                 return web.json_response(reply, status=reply["status"],
                                          headers={"Cache-Control": "no-store"})
             if operation == "get":
@@ -411,6 +452,12 @@ class CheckpointWorkers:
             if len({worker_identity(worker) for worker in workers}) != len(workers):
                 raise ValueError("Duplicate checkpoint helper")
             epoch = self.coordinator.boot_epoch
+            if body.get("membership_only") is True:
+                if body.get("workers") != []:
+                    raise ValueError("Membership discovery enumerates current helper links")
+                return web.json_response(dict(protocol=PROTOCOL, boot_epoch=epoch,
+                    service_id=service_id, membership_only=True, workers=workers),
+                    headers={"Cache-Control": "no-store"})
             replies = await asyncio.gather(*(self.rpc(worker, "checkpoint.status", service_id)
                 for worker in workers), return_exceptions=True)
             if epoch != self.coordinator.boot_epoch:
@@ -427,11 +474,54 @@ class CheckpointWorkers:
         except (ValueError, TypeError, KeyError) as error:
             raise web.HTTPBadRequest(text=str(error))
 
+    def collect_after_publication(self, target, binding, identity):
+        """One notification in flight and one latest root per connected replica.
+
+        Local pruning only follows a durable witness commit. Its latency should
+        never extend that commit's RPC. A later root also retires older roots.
+        """
+        service = identity["service_id"]
+        key = (target["worker_id"], service)
+        link = self.links.get(key)
+        if not link or not self._current(worker_identity(target), link, service):
+            return
+        prior = self.collections.get(key)
+        if prior is not None:
+            prior["latest"] = (link, target, binding, identity)
+            return
+
+        work = {"latest": (link, target, binding, identity)}
+        self.collections[key] = work
+
+        async def collect():
+            try:
+                while work["latest"] is not None:
+                    current, worker, grant, root = work["latest"]
+                    work["latest"] = None
+                    head = self.head(service)
+                    if (self.links.get(key) is not current or not head
+                            or head["digest"] != root["digest"]
+                            or not self.coordinator.validate_preparation(grant)["valid"]):
+                        continue
+                    try:
+                        await self.rpc(worker, "checkpoint.published", service,
+                                       binding=grant, checkpoint=root)
+                    except (web.HTTPException, ConnectionError, RuntimeError):
+                        pass  # A later published head retries cleanup.
+            finally:
+                self.collections.pop(key, None)
+
+        work["task"] = asyncio.create_task(collect())
+
     async def close(self):
+        tasks = [job["task"] for job in self.collections.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*(link["socket"].close(code=1001, message=b"Gateway stopped")
                                for link in list(self.links.values())), return_exceptions=True)
         await asyncio.gather(*list(self.closing), return_exceptions=True)
 
     def mount(self, app):
         app.router.add_get("/service-worker/{worker_id}/connect", self.connect)
-        app.router.add_post("/api/service-checkpoints/{operation:replicate|get|status|chunk-put|chunk-get|chunk-missing}", self.request)
+        app.router.add_post("/api/service-checkpoints/{operation:replicate|get|status|chunk-put-many|chunk-put|chunk-get|chunk-missing}", self.request)

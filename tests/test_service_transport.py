@@ -176,7 +176,7 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         request = await socket.receive_json(timeout=1)
         response = await task
         self.assertEqual(503, response.status)
-        self.assertEqual("Service authority is unavailable", await response.text())
+        self.assertEqual("Authority RPC deadline exceeded", await response.text())
         self.assertEqual({}, self.services.pending)
         await self.reply(socket, request, {"late": True})
         self.services.rpc_timeout = .5
@@ -362,6 +362,32 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
             service_id=request["service_id"],
             checkpoint=checkpoint if checkpoint is not None else identity,
             result={"durable": durable}))
+
+    async def test_membership_does_not_wait_for_a_helper_disk_scan(self):
+        await self.helper_socket()
+        response = await self.post("/api/service-checkpoints/status",
+            dict(service_id="example", workers=[], membership_only=True), True)
+        result = await response.json()
+        self.assertEqual(200, response.status)
+        self.assertTrue(result["membership_only"])
+        self.assertEqual([dict(worker_id="mac", worker_incarnation="boot1")], result["workers"])
+        self.assertFalse(self.helpers.pending)
+
+    async def test_committed_root_does_not_wait_for_replica_garbage_collection(self):
+        helper = await self.helper_socket()
+        body = self.replicate(targets=[dict(worker_id="mac", worker_incarnation="boot1")])
+        body["checkpoint"]["package"]["payload"] = {"state": {"format": "biomerte-controller-state/1"}}
+        task = asyncio.create_task(self.post("/api/service-checkpoints/replicate", body, True))
+        request = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.put", request["type"])
+        self.assertFalse(task.done())
+        await self.helper_reply(helper, request)
+        collection = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.published", collection["type"])
+        response = await asyncio.wait_for(task, 1)
+        self.assertEqual(200, response.status)
+        self.assertTrue((await response.json())["acknowledgements"][0]["durable"])
+        await self.helper_reply(helper, collection)
 
     async def test_checkpoint_replicates_to_standby_before_active_authority_exists(self):
         helper = await self.helper_socket()
@@ -599,6 +625,48 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         response = await task
         self.assertEqual(503, response.status)
         await response.read()
+
+    async def test_chunk_batch_requires_every_exact_durable_receipt_in_order(self):
+        helper = await self.helper_socket()
+        raw = [b"first signed block", b"second signed block"]
+        blocks = [dict(digest=hashlib.sha256(b).hexdigest(), data=base64.b64encode(b).decode())
+                  for b in raw]
+        good = [dict(digest=block["digest"], bytes=len(b), durable=True)
+                for block, b in zip(blocks, raw)]
+        body = dict(service_id="example", worker=dict(worker_id="mac", worker_incarnation="boot1"),
+                    binding=self.binding, blocks=blocks)
+        task = asyncio.create_task(self.post("/api/service-checkpoints/chunk-put-many", body, True))
+        request = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.chunk.put_many", request["type"])
+        self.assertEqual([dict(v, bytes=len(b)) for v, b in zip(blocks, raw)], request["blocks"])
+        # A mismatched reply must leave the original request awaiting its real receipts.
+        for wrong in [good[:1], good[::-1], [good[0], good[0]],
+                      [good[0], dict(good[1], bytes=True)],
+                      [dict(good[0], durable=False), good[1]]]:
+            await self.chunk_reply(helper, request, {"receipts": wrong})
+        await self.chunk_reply(helper, request, {"receipts": good})
+        response = await task
+        self.assertEqual(200, response.status)
+        self.assertEqual(good, (await response.json())["result"]["receipts"])
+        self.assertIsNone(self.helpers.head("example"))
+        self.assertEqual({}, self.helpers.pending)
+
+    async def test_chunk_batch_limits_and_stale_binding_fail_before_forwarding(self):
+        def block(raw):
+            return dict(digest=hashlib.sha256(raw).hexdigest(), data=base64.b64encode(raw).decode())
+        small = block(b"small")
+        base = dict(service_id="example", worker=dict(worker_id="mac", worker_incarnation="boot1"),
+                    binding=self.binding)
+        over_bytes = [block(bytes([n]) * (256 * 1024)) for n in range(4)] + [small]
+        for blocks in ([], [small, small], [small] * 257, [dict(small, digest="0" * 64)], over_bytes):
+            response = await self.post("/api/service-checkpoints/chunk-put-many", dict(base, blocks=blocks), True)
+            self.assertEqual(400, response.status)
+            await response.read()
+        response = await self.post("/api/service-checkpoints/chunk-put-many",
+            dict(base, blocks=[small], binding=dict(self.binding, grant_token="stale")), True)
+        self.assertEqual(409, response.status)
+        await response.read()
+        self.assertEqual({}, self.helpers.pending)
 
     async def test_chunk_request_refuses_stale_grant_bad_digest_and_oversize(self):
         raw = b"x"
