@@ -176,7 +176,7 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         request = await socket.receive_json(timeout=1)
         response = await task
         self.assertEqual(503, response.status)
-        self.assertEqual("Service authority is unavailable", await response.text())
+        self.assertEqual("Authority RPC deadline exceeded", await response.text())
         self.assertEqual({}, self.services.pending)
         await self.reply(socket, request, {"late": True})
         self.services.rpc_timeout = .5
@@ -362,6 +362,32 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
             service_id=request["service_id"],
             checkpoint=checkpoint if checkpoint is not None else identity,
             result={"durable": durable}))
+
+    async def test_membership_does_not_wait_for_a_helper_disk_scan(self):
+        await self.helper_socket()
+        response = await self.post("/api/service-checkpoints/status",
+            dict(service_id="example", workers=[], membership_only=True), True)
+        result = await response.json()
+        self.assertEqual(200, response.status)
+        self.assertTrue(result["membership_only"])
+        self.assertEqual([dict(worker_id="mac", worker_incarnation="boot1")], result["workers"])
+        self.assertFalse(self.helpers.pending)
+
+    async def test_committed_root_does_not_wait_for_replica_garbage_collection(self):
+        helper = await self.helper_socket()
+        body = self.replicate(targets=[dict(worker_id="mac", worker_incarnation="boot1")])
+        body["checkpoint"]["package"]["payload"] = {"state": {"format": "biomerte-controller-state/1"}}
+        task = asyncio.create_task(self.post("/api/service-checkpoints/replicate", body, True))
+        request = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.put", request["type"])
+        self.assertFalse(task.done())
+        await self.helper_reply(helper, request)
+        collection = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.published", collection["type"])
+        response = await asyncio.wait_for(task, 1)
+        self.assertEqual(200, response.status)
+        self.assertTrue((await response.json())["acknowledgements"][0]["durable"])
+        await self.helper_reply(helper, collection)
 
     async def test_checkpoint_replicates_to_standby_before_active_authority_exists(self):
         helper = await self.helper_socket()

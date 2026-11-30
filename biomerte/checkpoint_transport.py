@@ -97,6 +97,7 @@ class CheckpointWorkers:
         self.links = {}
         self.pending = {}
         self.closing = set()
+        self.collections = {}
         self.limit = limit
         self.timeout = timeout
         self.heads = {}
@@ -406,12 +407,8 @@ class CheckpointWorkers:
                 if package and package.get("payload", {}).get("state", {}).get("format") == "biomerte-controller-state/1":
                     # This authenticated notification only permits local payload
                     # GC after head publication. It is not another commit vote.
-                    await asyncio.gather(*(self.rpc(target, "checkpoint.published", service_id,
-                        binding=binding, checkpoint=identity) for target in targets),
-                        return_exceptions=True)
-                    if (self.coordinator.boot_epoch != self.head_epoch or
-                            not self.coordinator.validate_preparation(binding)["valid"]):
-                        raise web.HTTPServiceUnavailable(text="Checkpoint publication epoch changed")
+                    for target in targets:
+                        self.collect_after_publication(target, binding, identity)
                 return web.json_response(dict(protocol=PROTOCOL, binding=binding,
                     checkpoint=identity, head=self.heads[service_id], acknowledgements=acknowledgements,
                     owner_only_witness_reference=self.durable_witness is not None),
@@ -455,6 +452,12 @@ class CheckpointWorkers:
             if len({worker_identity(worker) for worker in workers}) != len(workers):
                 raise ValueError("Duplicate checkpoint helper")
             epoch = self.coordinator.boot_epoch
+            if body.get("membership_only") is True:
+                if body.get("workers") != []:
+                    raise ValueError("Membership discovery enumerates current helper links")
+                return web.json_response(dict(protocol=PROTOCOL, boot_epoch=epoch,
+                    service_id=service_id, membership_only=True, workers=workers),
+                    headers={"Cache-Control": "no-store"})
             replies = await asyncio.gather(*(self.rpc(worker, "checkpoint.status", service_id)
                 for worker in workers), return_exceptions=True)
             if epoch != self.coordinator.boot_epoch:
@@ -471,7 +474,50 @@ class CheckpointWorkers:
         except (ValueError, TypeError, KeyError) as error:
             raise web.HTTPBadRequest(text=str(error))
 
+    def collect_after_publication(self, target, binding, identity):
+        """One notification in flight and one latest root per connected replica.
+
+        Local pruning only follows a durable witness commit. Its latency should
+        never extend that commit's RPC. A later root also retires older roots.
+        """
+        service = identity["service_id"]
+        key = (target["worker_id"], service)
+        link = self.links.get(key)
+        if not link or not self._current(worker_identity(target), link, service):
+            return
+        prior = self.collections.get(key)
+        if prior is not None:
+            prior["latest"] = (link, target, binding, identity)
+            return
+
+        work = {"latest": (link, target, binding, identity)}
+        self.collections[key] = work
+
+        async def collect():
+            try:
+                while work["latest"] is not None:
+                    current, worker, grant, root = work["latest"]
+                    work["latest"] = None
+                    head = self.head(service)
+                    if (self.links.get(key) is not current or not head
+                            or head["digest"] != root["digest"]
+                            or not self.coordinator.validate_preparation(grant)["valid"]):
+                        continue
+                    try:
+                        await self.rpc(worker, "checkpoint.published", service,
+                                       binding=grant, checkpoint=root)
+                    except (web.HTTPException, ConnectionError, RuntimeError):
+                        pass  # A later published head retries cleanup.
+            finally:
+                self.collections.pop(key, None)
+
+        work["task"] = asyncio.create_task(collect())
+
     async def close(self):
+        tasks = [job["task"] for job in self.collections.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*(link["socket"].close(code=1001, message=b"Gateway stopped")
                                for link in list(self.links.values())), return_exceptions=True)
         await asyncio.gather(*list(self.closing), return_exceptions=True)

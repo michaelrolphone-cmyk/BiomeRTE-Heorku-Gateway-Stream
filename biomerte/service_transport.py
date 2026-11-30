@@ -180,8 +180,10 @@ class ServiceAuthorities:
 
     async def rpc(self, service_id, payload, *, preparation=False):
         link = self.links.get(service_id)
-        if not link or not self._admitted(service_id, link, preparation):
-            raise web.HTTPServiceUnavailable(text="Service authority is unavailable")
+        if not link or link["socket"].closed:
+            raise web.HTTPServiceUnavailable(text="Authority socket disconnected")
+        if not self._admitted(service_id, link, preparation):
+            raise web.HTTPServiceUnavailable(text="Authority placement is not admitted")
         if len(self.pending) >= self.limit:
             raise web.HTTPTooManyRequests()
         identity = uuid.uuid4().hex
@@ -198,8 +200,10 @@ class ServiceAuthorities:
             if not self._admitted(service_id, link, preparation):
                 raise web.HTTPServiceUnavailable(text="Service placement changed during request")
             return value
-        except (asyncio.TimeoutError, ConnectionError, RuntimeError):
-            raise web.HTTPServiceUnavailable(text="Service authority is unavailable")
+        except asyncio.TimeoutError:
+            raise web.HTTPServiceUnavailable(text="Authority RPC deadline exceeded")
+        except (ConnectionError, RuntimeError):
+            raise web.HTTPServiceUnavailable(text="Authority socket disconnected")
         finally:
             self.pending.pop(identity, None)
 
