@@ -42,6 +42,8 @@ def application(config):
         config.get('service_coordinator_secret', next(iter(secrets.values()))),
         max_lease_ttl_s=config.get('service_coordinator_max_lease_ttl_s', 30),
         reserved_authorities=secrets)
+    if "heroku_gateway" in config:
+        coordinator.heroku_gateway = config["heroku_gateway"]
     for manifest in config.get("service_manifests", []):
         coordinator.configure(manifest)
     services = ServiceAuthorities(coordinator,
@@ -86,7 +88,7 @@ def application(config):
             durable.start()
         app.on_startup.append(start_witness)
     async def health(request):
-        return web.json_response({'state':'ready','protocol':'leased-stream-inspect-v1',
+        return web.json_response({**coordinator.witness_diagnostics(), 'heroku_gateway':coordinator.heroku_gateway, 'state':'ready','protocol':'leased-stream-inspect-v1',
             'authorities':sorted(secrets),
             'authority_inspection_links':sorted(authorities.links),'sessions':len(router.sessions),
             'service_authority_links':sorted(services.links),

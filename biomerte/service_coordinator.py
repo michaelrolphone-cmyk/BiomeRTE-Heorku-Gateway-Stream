@@ -5,6 +5,7 @@ External effects require the existing resource fence. Gateway-fenced admission
 is reserved until a mandatory routing adapter exists. One gateway process owns
 this namespace. No assignment, heartbeat or grant is written to a journal.
 """
+import asyncio
 import hashlib
 import hmac
 import json
@@ -85,6 +86,12 @@ class Coordinator:
         # The authority transport supplies a pure local liveness observation.
         self.preparation_connected = None
         self.authority_transport_status = None
+        self.placement_changed = None
+        self.scope_revision = 0
+        self.grant_generation = 0
+        self.timer_running = False
+        self.witness_status = None
+        self.heroku_gateway = {"commit": None, "image_digest": None}
         self.witness_deadline = None
         self.publication_pending = None
 
@@ -116,6 +123,9 @@ class Coordinator:
         ttl = _number(value.get("lease_ttl_s", 10), "lease_ttl_s")
         if ttl > self.max_lease_ttl_s:
             raise ValueError("lease_ttl_s exceeds the configured restart grace bound")
+        limit = value.get("pending_limit", 32)
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("pending_limit must be a positive integer")
         _number(value.get("worker_ttl_s", 10), "worker_ttl_s")
         _number(value.get("startup_grace_s", 20), "startup_grace_s")
         preferred = value.get("preferred_workers", [])
@@ -219,6 +229,7 @@ class Coordinator:
             item["reason"] = "manifest_update_draining"
         item["conflicting_revisions"].clear()
         item["configured"] = True
+        self._placement_changed(item)
         return self._summary(manifest["id"], item, now)
 
     def record_capability_demand(self, service_id, revision, lease, deadline):
@@ -359,7 +370,24 @@ class Coordinator:
         connected = self.preparation_connected
         return connected is not None and connected(grant_binding(grant)) is True
 
+    def _placement_changed(self, item):
+        grant = item["grant"]
+        binding = grant_binding(grant) if grant and not grant["draining"] else None
+        revision = item["manifest"]["revision"]
+        previous = item.get("published_binding")
+        if previous == binding and item.get("scope_revision") == revision:
+            return
+        item["published_binding"] = binding
+        item["scope_revision"] = revision
+        self.scope_revision += 1
+        if previous is not None and previous != binding and self.placement_changed:
+            self.placement_changed(previous)
+
     def _reconcile(self, service_id, item, now):
+        self._reconcile_grant(service_id, item, now)
+        self._placement_changed(item)
+
+    def _reconcile_grant(self, service_id, item, now):
         manifest = item["manifest"]
         ttl = manifest.get("worker_ttl_s", 10)
         item["candidates"] = {key: value for key, value in item["candidates"].items()
@@ -438,7 +466,8 @@ class Coordinator:
             return (preferred.index(worker_id) if worker_id in preferred else len(preferred),
                     worker_id, incarnation)
         worker_key, candidate = min(eligible, key=rank)
-        item["grant"] = dict(service_id=service_id,
+        self.grant_generation += 1
+        item["grant"] = dict(service_id=service_id, grant_generation=self.grant_generation,
             manifest_revision=manifest["revision"], boot_epoch=self.boot_epoch,
             grant_token=secrets.token_urlsafe(32), worker_key=worker_key,
             worker_id=worker_key[0], worker_incarnation=worker_key[1],
@@ -465,6 +494,7 @@ class Coordinator:
                     not item["candidates"] and item["grant"] is None and
                     now - item["last_seen"] >= retention):
                 del self.services[service_id]
+                self.scope_revision += 1
 
     def heartbeat(self, body):
         if not isinstance(body, dict):
@@ -476,7 +506,6 @@ class Coordinator:
         if not isinstance(rows, list):
             raise ValueError("services must be a list")
         now = self.clock()
-        self._prune(now)
         seen_ids, accepted_ids, errors = set(), set(), {}
         # Validate each service independently: one bad rollout must not expire
         # unrelated healthy services in the same worker heartbeat.
@@ -511,6 +540,7 @@ class Coordinator:
                         item["conflicting_revisions"].update(
                             (item["manifest"]["revision"], manifest["revision"]))
                     raise Conflict("manifest_conflict: configure with expected_revision")
+                self._reconcile(service_id, item, now)
                 grant = item["grant"]
                 identity = dict(row, worker_id=worker, worker_incarnation=incarnation)
                 matched = self._matches(grant, identity)
@@ -538,7 +568,8 @@ class Coordinator:
             except (ValueError, TypeError) as error:
                 errors[service_id or "invalid_service_" + str(len(errors))] = str(error)
         assignments = []
-        for service_id, item in self.services.items():
+        for service_id in sorted(seen_ids & self.services.keys()):
+            item = self.services[service_id]
             self._reconcile(service_id, item, now)
             grant = item["grant"]
             if (service_id in accepted_ids and grant and not grant["draining"] and
@@ -559,7 +590,7 @@ class Coordinator:
         value = {key: grant[key] for key in (
             "service_id", "manifest_revision", "boot_epoch", "grant_token",
             "worker_id", "worker_incarnation")}
-        value.update(lease_ttl_s=max(0, grant["expires"] - now),
+        value.update(grant_generation=grant["grant_generation"], lease_ttl_s=max(0, grant["expires"] - now),
                      state=item["reason"],
                      state_ready=self._state_ready(item, candidate, grant),
                      effect_ready=self._fence_ready(item, candidate, grant))
@@ -609,7 +640,8 @@ class Coordinator:
 
     def catalog(self):
         now = self.clock()
-        self._prune(now)
+        if not self.timer_running:
+            self._prune(now)
         return dict(protocol=PROTOCOL, boot_epoch=self.boot_epoch,
                     manifests=self._catalog_manifests(),
                     configured_revisions=self._configured_revisions(),
@@ -617,10 +649,17 @@ class Coordinator:
                                for sid, item in self.services.items()
                                if item.get("conflicting_revisions")})
 
+    def witness_diagnostics(self):
+        if self.witness_status:
+            return self.witness_status()
+        return dict(epoch_changes=0, last_epoch_change_at=None, last_refresh_error=None, refresh_failures=0)
+
     def status(self):
         now = self.clock()
-        self._prune(now)
-        return dict(protocol=PROTOCOL, authority_mode="single_process",
+        if not self.timer_running:
+            self._prune(now)
+        return dict(**self.witness_diagnostics(),
+            heroku_gateway=self.heroku_gateway, protocol=PROTOCOL, authority_mode="single_process",
             boot_epoch=self.boot_epoch, max_lease_ttl_s=self.max_lease_ttl_s,
             boot_grace_remaining_s=max(0, self.boot_until - now),
             supported_features=["verified_external_fence_wait",
@@ -637,44 +676,48 @@ class Coordinator:
         item = self.services.get(value.get("service_id")) if isinstance(value, dict) else None
         grant = item["grant"] if item else None
         if (grant and exact_binding(value, grant) and grant["boot_epoch"] == self.boot_epoch
-                and not grant["draining"] and now < grant["expires"]
+                and self._grant_live(item, grant, now)
                 and grant["manifest_revision"] == item["manifest"]["revision"]):
             return grant
         return None
 
+    def _grant_live(self, item, grant, now):
+        if grant["draining"] or now >= grant["expires"]:
+            return False
+        if self.witness_deadline and now >= self.witness_deadline():
+            return False
+        candidate = item["candidates"].get(grant["worker_key"])
+        return self._candidate_reason(item, candidate, now, grant) is None
+
     def validate_preparation(self, value):
         """Admission for staging/recovery only; this is never an effect grant."""
         now = self.clock()
-        self._prune(now)
         grant = self.preparation_binding(value, now)
         valid = grant is not None
         return dict(valid=valid, reason="valid_preparation" if valid else "stale_or_revoked_grant",
-                    boot_epoch=self.boot_epoch,
+                    boot_epoch=self.boot_epoch, grant_generation=grant["grant_generation"] if valid else None,
                     lease_ttl_s=max(0, grant["expires"] - now) if valid else 0)
 
     def current_grant(self, service_id, *, preparation=False):
         now = self.clock()
-        self._prune(now)
         item = self.services.get(service_id)
         grant = item["grant"] if item else None
         if not grant:
             return None
         binding = grant_binding(grant)
-        if not self.validate_preparation(binding)["valid"]:
-            return None
-        if not preparation and not self.validate(binding)["valid"]:
+        validate = self.validate_preparation if preparation else self.validate
+        if not validate(binding)["valid"]:
             return None
         return self._grant_view(item, now)
 
     def worker_current(self, worker_id, worker_incarnation, service_id=None):
         """Helpers follow supervisor liveness, independently of child health."""
         now = self.clock()
-        self._prune(now)
         incarnations = set()
         eligible = False
         for sid, item in self.services.items():
             for (worker, incarnation), candidate in item["candidates"].items():
-                if worker != worker_id:
+                if worker != worker_id or now - candidate["seen"] >= item["manifest"].get("worker_ttl_s", 10):
                     continue
                 incarnations.add(incarnation)
                 if ((service_id is None or sid == service_id) and
@@ -686,10 +729,9 @@ class Coordinator:
 
     def validate(self, value):
         now = self.clock()
-        self._prune(now)
         item = self.services.get(value.get("service_id"))
         grant = item["grant"] if item else None
-        valid = bool(self._matches(grant, value) and not grant["draining"] and
+        valid = bool(self._matches(grant, value) and self._grant_live(item, grant, now) and
                      (value.get("manifest_revision") in (None, grant["manifest_revision"])))
         if valid and item["manifest"].get("activation"):
             valid = exact_binding(value, grant)
@@ -701,17 +743,18 @@ class Coordinator:
             if valid and item["manifest"].get("capability_lease") and candidate.get("healthy") is not True:
                 valid, reason = False, "awaiting_worker_readiness"
         return dict(valid=bool(valid), reason=reason, boot_epoch=self.boot_epoch,
+                    grant_generation=grant["grant_generation"] if valid else None,
                     lease_ttl_s=max(0, grant["expires"] - now) if valid else 0)
 
     def release(self, value):
         now = self.clock()
-        self._prune(now)
         item = self.services.get(value.get("service_id"))
         grant = item["grant"] if item else None
-        if not self._matches(grant, value):
+        if not self._matches(grant, value) or now >= grant["expires"]:
             raise Conflict("stale_or_revoked_grant")
         grant["draining"] = True
         item["reason"] = "released_draining"
+        self._placement_changed(item)
         candidate = item["candidates"].get(grant["worker_key"])
         if candidate:
             candidate["released"] = True
@@ -720,6 +763,21 @@ class Coordinator:
         return self._summary(value["service_id"], item, now)
 
     def mount(self, app):
+        async def maintain(app):
+            async def tick():
+                while True:
+                    self._prune(self.clock())
+                    await asyncio.sleep(1)
+            self.timer_running = True
+            task = asyncio.create_task(tick())
+            try:
+                yield
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self.timer_running = False
+        app.cleanup_ctx.append(maintain)
+
         def authorize(request):
             if request.headers.get("Origin"):
                 raise web.HTTPForbidden()

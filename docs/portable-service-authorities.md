@@ -127,9 +127,12 @@ It uses the coordinator Bearer credential, then sends:
 
 The registration acknowledgement contains `type: registered`,
 `protocol: biomerte-service-authority/1`, B, the logical authority ID, and the
-remaining placement TTL. The gateway also reports its shared pending RPC limit in
-`rpc_limit` and its reply timeout in seconds in `rpc_timeout_s`. These values
-are upper bounds shared with other callers. Older gateways omit both fields.
+remaining placement TTL. The gateway advertises the positive `grant_generation`
+alongside B. A grant drain sends `{"type":"revoke","binding":B}` to the registered
+authority. Each service has a separate authority RPC budget and a separate
+checkpoint RPC budget. The manifest field `pending_limit` sets both limits,
+defaulting to 32. Registration reports this service's `rpc_limit` and its
+`rpc_timeout_s` in seconds.
 Only the current complete grant may register. An
 obsolete connection cannot replace the admitted connection.
 
@@ -138,12 +141,10 @@ Registration retains a 5-second deadline. Application RPC replies have a separat
 the registration deadline. The Site proxy and relay firmware each allow 30 seconds
 for their request, leaving room for forwarding and response delivery.
 
-The authority can publish a checkpoint before a native call and again after a
-successful call. Each checkpoint replication phase allows up to 10 seconds for
-concurrent helper replies. Two full phases plus other work can still exceed the
-RPC budget: 20 seconds is not a worst-case execution guarantee. An RPC timeout
-removes the pending correlation and ignores a late reply; it does not cancel or
-replay work already dispatched. Placement and binding are still checked after
+A locally committed operation awaiting its witness may return HTTP 202 with
+the committed result and durability state. HTTP 503 distinguishes a missing
+authority connection from a connection lost during a call. An RPC timeout
+retires its pending correlation. An operation already dispatched can still commit. Placement and binding are still checked after
 every accepted reply.
 
 Authenticated `GET /api/service-coordinator/status` advertises
@@ -301,6 +302,13 @@ exact service. Ownership is not required. A helper connection is indexed by
 (worker_id, service_id); separate relay and controller helpers on the same host
 coexist without synthetic worker IDs. A duplicate current connection for the
 same pair is rejected, and reconnect cleanup retires only that pair.
+
+Helpers with LAN transport can register `checkpoint_lan` containing an HTTPS
+private IP origin in `url` and the TLS certificate's SHA-256 DER digest in
+`cert_sha256`. Both regular and membership-only checkpoint status carry the
+endpoint alongside the exact worker identity. A helper setting
+`membership_updates: true` receives a `membership_changed` message with its
+service ID and epoch when a peer connects or disconnects.
 
 The registration acknowledgement echoes service_id, worker identity and the
 gateway boot_epoch. New helpers wait for that exact acknowledgement before

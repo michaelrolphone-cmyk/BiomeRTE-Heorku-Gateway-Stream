@@ -1,0 +1,6 @@
+#!/bin/sh
+# Preserve the source revision inside the slug when dyno build metadata is disabled.
+set -eu
+if [ -n "${SOURCE_VERSION:-}" ]; then
+    printf '%s\n' "$SOURCE_VERSION" > build-commit
+fi

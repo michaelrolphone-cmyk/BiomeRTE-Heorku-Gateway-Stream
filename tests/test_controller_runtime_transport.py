@@ -214,6 +214,50 @@ class ControllerRuntimeRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, response.status)
         return await response.json()
 
+    async def test_not_connected_and_disconnected_are_distinct(self):
+        self.active()
+        absent = await self.post(self.call_path, self.envelope())
+        self.assertEqual((503, "Authority socket not connected"), (absent.status, await absent.text()))
+        socket = await self.socket()
+        pending = asyncio.create_task(self.post(self.call_path, self.envelope()))
+        await socket.receive_json(timeout=1)
+        await socket.close()
+        lost = await pending
+        self.assertEqual((503, "Authority socket disconnected"), (lost.status, await lost.text()))
+
+    async def test_resource_admission_forwards_retry_metadata(self):
+        socket = await self.socket()
+        self.active()
+        pending = asyncio.create_task(self.post(self.call_path, self.envelope()))
+        request = await socket.receive_json(timeout=1)
+        await socket.send_json(dict(type="call_result", id=request["id"], binding=request["binding"],
+            status=429, error="Managed controller is busy", band="read", retry_after=1))
+        response = await pending
+        self.assertEqual(429, response.status)
+        self.assertEqual("1", response.headers["Retry-After"])
+        self.assertEqual({"error": "Managed controller is busy", "band": "read", "retry_after": 1},
+                         await response.json())
+
+    async def test_local_commit_pending_is_forwarded_with_fence_and_provenance(self):
+        socket = await self.socket()
+        self.active()
+        pending = asyncio.create_task(self.post(self.call_path, self.envelope(operation="cap.acquire")))
+        request = await socket.receive_json(timeout=1)
+        result = {"lease_id": "lease", "durability": "durability_pending"}
+        await socket.send_json(dict(type="call_result", id=request["id"], binding=request["binding"],
+                                    status=202, result=result))
+        response = await pending
+        self.assertEqual(202, response.status)
+        self.assertEqual({"result": result}, await response.json())
+        self.assertEqual(str(request["grant_generation"]), response.headers["X-Biome-Grant-Generation"])
+        self.coordinator.heroku_gateway = {"commit": "a" * 40, "image_digest": None}
+        pending = asyncio.create_task(self.post(self.call_path, self.envelope(operation="system.status")))
+        request = await socket.receive_json(timeout=1)
+        await self.answer(socket, request, {"components": {"controller_app": {"commit": "b" * 40}}})
+        components = (await (await pending).json())["result"]["components"]
+        self.assertEqual(self.coordinator.heroku_gateway, components["heroku_gateway"])
+        self.assertEqual("b" * 40, components["controller_app"]["commit"])
+
     async def test_both_aliases_resolve_to_the_same_current_logical_authority(self):
         await self.socket()
         self.active()
