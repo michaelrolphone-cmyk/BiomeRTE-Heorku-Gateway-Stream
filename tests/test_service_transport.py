@@ -65,12 +65,12 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(binding, message["binding"])
         return socket
 
-    async def helper_socket(self, worker="mac", incarnation="boot1"):
+    async def helper_socket(self, worker="mac", incarnation="boot1", **options):
         socket = await self.client.ws_connect(self.base + "/service-worker/" + worker + "/connect",
                                               headers=self.headers)
         self.addAsyncCleanup(socket.close)
         await socket.send_json(dict(type="register", worker_id=worker,
-                                    worker_incarnation=incarnation, service_id="example"))
+                                    worker_incarnation=incarnation, service_id="example", **options))
         self.assertEqual("registered", (await socket.receive_json(timeout=1))["type"])
         return socket
 
@@ -96,6 +96,59 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
     async def reply(self, socket, request, result=None):
         await socket.send_json(dict(type=request["type"] + "_result", id=request["id"],
             binding=request["binding"], status=200, result=result or {"id": "lease"}))
+
+    async def test_service_capacity_and_drain_push_are_scoped_to_one_authority(self):
+        self.services.limit = 1
+        first = await self.authority_socket()
+        spec = service_manifest(id="sibling", pending_limit=2, authority={
+            "id": "c" * 64, "resources": ["sibling.resource"], "providers": ["d" * 64]})
+        grant = heartbeat(self.coordinator, spec, "pi")["assignments"][0]
+        second = await self.client.ws_connect(self.base + "/service-authority/sibling/connect",
+                                             headers=self.headers)
+        self.addAsyncCleanup(second.close)
+        await second.send_json({"type": "register", "binding": grant_binding(grant)})
+        self.assertEqual(2, (await second.receive_json())["rpc_limit"])
+        payload = {"type": "call", "envelope": self.envelope()}
+        held = asyncio.create_task(self.services.rpc("example", payload, preparation=True))
+        request = await first.receive_json()
+        with self.assertRaises(web.HTTPTooManyRequests):
+            await self.services.rpc("example", payload, preparation=True)
+        sibling = asyncio.create_task(self.services.rpc("sibling", payload, preparation=True))
+        sibling_request = await second.receive_json()
+        await self.reply(second, sibling_request, {"ok": True})
+        self.assertEqual(200, (await sibling)["status"])
+        self.assertGreater(sibling_request["grant_generation"], request["grant_generation"])
+        self.coordinator.release(self.binding)
+        self.assertEqual({"type": "revoke", "binding": self.binding}, await first.receive_json(timeout=1))
+        await self.reply(first, request)
+        with self.assertRaises(web.HTTPServiceUnavailable):
+            await held
+        self.assertEqual({}, self.services.pending)
+
+    async def test_scope_is_indexed_without_coordinator_status_or_prune(self):
+        with patch.object(self.coordinator, "status", side_effect=AssertionError), \
+             patch.object(self.coordinator, "_prune", side_effect=AssertionError):
+            self.assertEqual("example", self.services.scope(resource=RESOURCE)[0])
+            self.assertEqual("example", self.services.scope(authority=AUTHORITY)[0])
+            replacement = service_manifest(authority={"id": AUTHORITY, "resources": ["changed"],
+                                                       "providers": [PROVIDER]})
+            self.coordinator.configure(replacement, self.spec["revision"])
+            self.assertIsNone(self.services.scope(resource=RESOURCE))
+            self.assertEqual("example", self.services.scope(resource="changed")[0])
+
+    async def test_pinned_lan_membership_changes_are_pushed_to_subscribers(self):
+        primary = await self.helper_socket("pi", membership_updates=True)
+        endpoint = {"url": "https://192.168.1.33:8700", "cert_sha256": "b" * 64}
+        replica = await self.helper_socket("mac", checkpoint_lan=endpoint)
+        message = await primary.receive_json(timeout=1)
+        self.assertEqual(("membership_changed", "example"), (message["type"], message["service_id"]))
+        response = await self.post("/api/service-checkpoints/status",
+            {"service_id": "example", "workers": [], "membership_only": True}, True)
+        workers = {w["worker_id"]: w for w in (await response.json())["workers"]}
+        self.assertEqual(endpoint, workers["mac"]["checkpoint_lan"])
+        self.assertNotIn("checkpoint_lan", workers["pi"])
+        await replica.close()
+        self.assertEqual("membership_changed", (await primary.receive_json(timeout=1))["type"])
 
     async def test_default_rpc_budget_is_separate_from_registration(self):
         services = ServiceAuthorities(self.coordinator, SECRET)

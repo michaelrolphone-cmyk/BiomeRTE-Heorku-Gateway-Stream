@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -41,6 +42,16 @@ class WitnessDeploymentTests(unittest.TestCase):
         result = self.config()
         self.assertFalse(any(key.startswith("durable_witness_") for key in result))
         self.assertEqual({"a" * 64: PARENT}, result["secrets"])
+
+    def test_gateway_provenance_uses_runtime_or_slug_build_commit(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        commit = "a" * 40
+        subprocess.run([str(root / "bin" / "post_compile")], check=True,
+                       cwd=self.directory, env={"SOURCE_VERSION": commit})
+        self.assertEqual({"commit": commit, "image_digest": None}, self.config()["heroku_gateway"])
+        image = "sha256:" + "d" * 64
+        value = self.config(dict(self.environ, HEROKU_BUILD_COMMIT="b" * 40, BIOME_IMAGE_DIGEST=image))
+        self.assertEqual({"commit": "b" * 40, "image_digest": image}, value["heroku_gateway"])
 
     def test_pinned_public_file_derives_exact_separate_credential(self):
         self.write()

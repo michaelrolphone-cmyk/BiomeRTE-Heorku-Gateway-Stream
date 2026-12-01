@@ -66,6 +66,11 @@ class GatewayShutdownTests(unittest.IsolatedAsyncioTestCase):
                     port = await asyncio.wait_for(wait_for("port"), 5)
                     owner = json.loads(await asyncio.wait_for(wait_for("acquired"), 2))
                     async with ClientSession() as client:
+                        async with client.get(f"http://127.0.0.1:{port}/health") as response:
+                            health = await response.json()
+                            self.assertEqual(1, health["epoch_changes"])
+                            self.assertIsNotNone(health["last_epoch_change_at"])
+                            self.assertIsNone(health["last_refresh_error"])
                         async with client.ws_connect(
                                 f"http://127.0.0.1:{port}/authority/{NODE}/connect",
                                 headers={"Authorization": "Authority " + authority_key(SECRET, NODE)}) as socket:

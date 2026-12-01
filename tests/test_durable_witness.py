@@ -214,6 +214,41 @@ class DurableWitnessTests(unittest.IsolatedAsyncioTestCase):
             await self.witness.commit(packet(2, "c" * 64, "a" * 64))
         self.assertEqual("b" * 64, self.metadata.head["digest"])
 
+    async def test_three_renew_timeouts_preserve_grants_and_report_each_failure(self):
+        epoch = self.coordinator.boot_epoch
+        spec = manifest()
+        grant = heartbeat(self.coordinator, spec, "pi")["assignments"][0]
+        self.witness.request = AsyncMock(side_effect=asyncio.TimeoutError)
+        with self.assertLogs("biomerte.durable_witness", level="WARNING") as captured:
+            for _ in range(3):
+                self.clock.advance(1)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await self.witness.refresh()
+                self.assertTrue(self.coordinator.validate(grant)["valid"])
+        self.assertEqual(["renew"] * 3, [call.args[0] for call in self.witness.request.await_args_list])
+        self.assertEqual(3, len(captured.records))
+        self.assertEqual(epoch, self.coordinator.boot_epoch)
+        status = self.coordinator.status()
+        self.assertEqual(1, status["epoch_changes"])
+        self.assertEqual(3, status["refresh_failures"])
+        self.assertEqual("timeout", status["last_refresh_error"]["status_class"])
+        self.assertGreater(status["last_refresh_error"]["remaining_s"], 0)
+        self.witness.request = self.metadata.request
+        await self.witness.refresh()
+        self.assertTrue(self.coordinator.validate(grant)["valid"])
+
+    async def test_explicit_refusal_fences_without_reacquiring_before_known_expiry(self):
+        self.witness.request = AsyncMock(side_effect=WitnessError(409))
+        for _ in range(2):
+            with self.assertRaises(WitnessError):
+                await self.witness.refresh()
+            self.assertFalse(self.witness.current())
+        self.clock.advance(41)
+        with self.assertRaises(WitnessError):
+            await self.witness.refresh()
+        self.assertEqual(["renew", "renew", "acquire"],
+                         [call.args[0] for call in self.witness.request.await_args_list])
+
     async def test_explicit_lease_refusal_immediately_fences_cached_authority(self):
         self.assertTrue(self.witness.current())
         self.metadata.lease["boot_id"] = "replacement-witness"

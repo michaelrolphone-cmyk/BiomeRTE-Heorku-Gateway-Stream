@@ -33,7 +33,7 @@ def authorize_coordinator(request, coordinator):
 
 
 class ServiceAuthorities:
-    def __init__(self, coordinator, secret, *, limit=64, timeout=5, rpc_timeout=20,
+    def __init__(self, coordinator, secret, *, limit=32, timeout=5, rpc_timeout=20,
                  heartbeat=15):
         self.coordinator = coordinator
         self.secret = secret
@@ -50,6 +50,10 @@ class ServiceAuthorities:
                 or heartbeat <= 0):
             raise ValueError("Positive authority heartbeat required")
         self.heartbeat = heartbeat
+        self.scope_revision = -1
+        self.scope_index = {}
+        self.service_scopes = {}
+        coordinator.placement_changed = self.revoke
         coordinator.preparation_connected = self.preparation_connected
         coordinator.authority_transport_status = self.timeout_status
 
@@ -67,20 +71,44 @@ class ServiceAuthorities:
                     and exact_binding(link["binding"], binding))
 
     def scopes(self):
-        self.coordinator.status()
-        return {sid: item["manifest"]["authority"]
-                for sid, item in self.coordinator.services.items()
-                if item["manifest"].get("authority")}
+        if self.scope_revision != self.coordinator.scope_revision:
+            scopes, index = {}, {}
+            for sid, item in self.coordinator.services.items():
+                scope = item["manifest"].get("authority")
+                if not scope:
+                    continue
+                scopes[sid] = scope
+                index["authority", scope["id"]] = (sid, scope)
+                for key, field in (("resource", "resources"), ("provider", "providers"),
+                                   ("controller", "controller_aliases")):
+                    for identity in scope.get(field, []):
+                        index[key, identity] = (sid, scope)
+            self.service_scopes, self.scope_index = scopes, index
+            self.scope_revision = self.coordinator.scope_revision
+        return self.service_scopes
 
-    def scope(self, *, resource=None, provider=None, authority=None, controller=None):
-        for sid, scope in self.scopes().items():
-            if ((resource is not None and resource in scope["resources"]) or
-                    (provider is not None and provider in scope["providers"]) or
-                    (authority is not None and authority == scope["id"]) or
-                    (controller is not None and scope.get("kind") == "controller"
-                     and controller in scope["controller_aliases"])):
-                return sid, scope
+    def scope(self, **selector):
+        self.scopes()
+        for key, value in selector.items():
+            if isinstance(value, str):
+                found = self.scope_index.get((key, value))
+                if found:
+                    return found
         return None
+
+    def revoke(self, binding):
+        link = self.links.get(binding["service_id"])
+        if not link or not exact_binding(binding, link["binding"]) or link["socket"].closed:
+            return
+
+        async def notify():
+            try:
+                await link["socket"].send_json(dict(type="revoke", binding=binding))
+            except (ConnectionError, RuntimeError):
+                pass  # A disconnected authority also loses its registered grant.
+        task = asyncio.create_task(notify())
+        self.closing.add(task)
+        task.add_done_callback(self.closing.discard)
 
     def inspection_secret(self, authority):
         return (service_authority_key(self.secret, authority)
@@ -95,16 +123,22 @@ class ServiceAuthorities:
         if self.links.get(service_id) is not link or link["socket"].closed:
             return False
         binding = link["binding"]
-        if not self.coordinator.validate_preparation(binding)["valid"]:
-            return False
-        return preparation or self.coordinator.validate(binding)["valid"]
+        validate = self.coordinator.validate_preparation if preparation else self.coordinator.validate
+        return validate(binding)["valid"]
 
     def _detach_requests(self, link):
-        for identity, pending in list(self.pending.items()):
+        service_id = link["binding"]["service_id"]
+        requests = self.pending.get(service_id, {})
+        for identity, pending in list(requests.items()):
             if pending["link"] is link:
-                self.pending.pop(identity)
+                requests.pop(identity)
                 if not pending["future"].done():
                     pending["future"].set_result(None)
+        if not requests:
+            self.pending.pop(service_id, None)
+
+    def _limit(self, service_id):
+        return self.coordinator.services[service_id]["manifest"].get("pending_limit", self.limit)
 
     async def connect(self, request):
         authorize_coordinator(request, self.coordinator)
@@ -141,9 +175,11 @@ class ServiceAuthorities:
                 await socket.close(code=1008, message=b"Service grant expired during registration")
                 return socket
             scope = self.scopes()[service_id]
+            link["grant_generation"] = grant["grant_generation"]
             await socket.send_json(dict(type="registered", protocol=PROTOCOL,
                 binding=binding, authority=scope["id"], lease_ttl_s=grant["lease_ttl_s"],
-                rpc_limit=self.limit, rpc_timeout_s=self.rpc_timeout))
+                grant_generation=grant["grant_generation"], rpc_limit=self._limit(service_id),
+                rpc_timeout_s=self.rpc_timeout))
             link["registered"] = True
             async for message in socket:
                 if message.type != WSMsgType.TEXT:
@@ -152,13 +188,14 @@ class ServiceAuthorities:
                     value = json.loads(message.data)
                     if not isinstance(value, dict):
                         continue
-                    pending = self.pending.get(value.get("id"))
+                    pending = self.pending.get(service_id, {}).get(value.get("id"))
                     if (not pending or pending["link"] is not link or
                             value.get("type") != pending["reply_type"] or
                             pending["future"].done() or
                             not exact_binding(value.get("binding"), binding) or
                             type(value.get("status")) is not int or
-                            value["status"] not in REPLY_STATUSES):
+                            (value["status"] not in REPLY_STATUSES and
+                             not (value["status"] == 202 and pending["reply_type"] == "call_result"))):
                         continue
                     if value["status"] == 200 and pending["reply_type"] == "inspect_result":
                         result = value.get("grant")
@@ -181,31 +218,35 @@ class ServiceAuthorities:
     async def rpc(self, service_id, payload, *, preparation=False):
         link = self.links.get(service_id)
         if not link or link["socket"].closed:
-            raise web.HTTPServiceUnavailable(text="Authority socket disconnected")
+            raise web.HTTPServiceUnavailable(text="Authority socket not connected")
         if not self._admitted(service_id, link, preparation):
             raise web.HTTPServiceUnavailable(text="Authority placement is not admitted")
-        if len(self.pending) >= self.limit:
-            raise web.HTTPTooManyRequests()
+        requests = self.pending.setdefault(service_id, {})
+        if len(requests) >= self._limit(service_id):
+            raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
         identity = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
-        self.pending[identity] = dict(link=link, future=future,
+        requests[identity] = dict(link=link, future=future,
             reply_type=payload["type"] + "_result", session=payload.get("session"),
             authority=payload.get("authority"))
         try:
             await link["socket"].send_json(dict(payload, id=identity,
-                binding=link["binding"], preparation=preparation))
+                binding=link["binding"], preparation=preparation, grant_generation=link["grant_generation"]))
             value = await asyncio.wait_for(future, self.rpc_timeout)
             if value is None:
                 raise ConnectionError("Authority disconnected")
             if not self._admitted(service_id, link, preparation):
                 raise web.HTTPServiceUnavailable(text="Service placement changed during request")
+            value["grant_generation"] = link["grant_generation"]
             return value
         except asyncio.TimeoutError:
             raise web.HTTPServiceUnavailable(text="Authority RPC deadline exceeded")
         except (ConnectionError, RuntimeError):
             raise web.HTTPServiceUnavailable(text="Authority socket disconnected")
         finally:
-            self.pending.pop(identity, None)
+            requests.pop(identity, None)
+            if not requests and self.pending.get(service_id) is requests:
+                self.pending.pop(service_id, None)
 
     async def inspect(self, authority, session):
         found = self.scope(authority=authority) or self.scope(controller=authority)
@@ -235,12 +276,31 @@ class ServiceAuthorities:
             raise web.HTTPServiceUnavailable(text="Managed service is unavailable")
         result = dict(service_id=service_id, authority=scope["id"],
             binding=grant_binding(grant), lease_ttl_s=grant["lease_ttl_s"],
-            state=grant["state"], effect_ready=grant["effect_ready"])
+            state=grant["state"], effect_ready=grant["effect_ready"], grant_generation=grant["grant_generation"])
         if scope.get("kind") == "controller":
             result.update(authority_kind="controller",
                 controller_aliases=list(scope["controller_aliases"]),
                 call_path="/api/controller-runtimes/" + scope["id"] + "/call")
         return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    @staticmethod
+    def _call_response(value, rejected):
+        headers = {"Cache-Control": "no-store", "X-Biome-Boot-Epoch": value["binding"]["boot_epoch"],
+                   "X-Biome-Grant-Generation": str(value["grant_generation"])}
+        if value["status"] not in (200, 202):
+            body = {"error": value.get("error", rejected)}
+            if value["status"] == 429:
+                if isinstance(value.get("band"), str):
+                    body["band"] = value["band"]
+                retry = value.get("retry_after")
+                if type(retry) is int and retry > 0:
+                    body["retry_after"] = retry
+                    headers["Retry-After"] = str(retry)
+        else:
+            body = {"result": value.get("result")}
+            if "durability" in value:
+                body["durability"] = value["durability"]
+        return web.json_response(body, status=value["status"], headers=headers)
 
     async def call(self, request):
         if request.headers.get("Origin"):
@@ -293,11 +353,7 @@ class ServiceAuthorities:
         preparation = recovery and active is None
         value = await self.rpc(service_id, dict(type="call", envelope=envelope),
                                preparation=preparation)
-        if value["status"] != 200:
-            return web.json_response({"error": value.get("error", "Service rejected request")},
-                                     status=value["status"])
-        return web.json_response({"result": value.get("result")},
-                                 headers={"Cache-Control": "no-store"})
+        return self._call_response(value, "Service rejected request")
 
     def _controller_scope(self, authority):
         found = self.scope(authority=authority)
@@ -346,11 +402,12 @@ class ServiceAuthorities:
         # dynamic provider list or rewrite the signed body to add a selector.
         # Native peer authorization remains the authority's responsibility.
         value = await self.rpc(service_id, dict(type="call", envelope=envelope))
-        if value["status"] != 200:
-            return web.json_response({"error": value.get("error", "Runtime rejected request")},
-                                     status=value["status"], headers={"Cache-Control": "no-store"})
-        return web.json_response({"result": value.get("result")},
-                                 headers={"Cache-Control": "no-store"})
+        if (value["status"] == 200 and envelope["operation"] == "system.status" and
+                isinstance(value.get("result"), dict)):
+            components = value["result"].setdefault("components", {})
+            if isinstance(components, dict):
+                components["heroku_gateway"] = self.coordinator.heroku_gateway
+        return self._call_response(value, "Runtime rejected request")
 
     async def controller_pair(self, request):
         if request.headers.get("Origin"):

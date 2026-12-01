@@ -117,6 +117,22 @@ class CheckpointServiceScopeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.reference(service), value["workers"][0]["checkpoint"])
             self.assertEqual(200, value["workers"][0]["status"])
 
+    async def test_capacity_is_per_service_even_on_one_worker(self):
+        self.helpers.limit = 1
+        relay = await self.scoped("relay")
+        controller = await self.scoped("controller")
+        pending = asyncio.create_task(self.helpers.rpc(self.worker, "checkpoint.status", "controller"))
+        first = await controller.receive_json(timeout=1)
+        with self.assertRaises(web.HTTPTooManyRequests):
+            await self.helpers.rpc(self.worker, "checkpoint.status", "controller")
+        other = asyncio.create_task(self.helpers.rpc(self.worker, "checkpoint.status", "relay"))
+        request = await relay.receive_json(timeout=1)
+        await relay.send_json(self.result(request, "relay"))
+        self.assertEqual(200, (await other)["status"])
+        await controller.send_json(self.result(first, "controller"))
+        self.assertEqual(200, (await pending)["status"])
+        self.assertFalse(self.helpers.pending)
+
     async def test_scope_without_a_helper_has_no_fallback_to_a_sibling(self):
         await self.legacy()
         with self.assertRaises(web.HTTPServiceUnavailable):

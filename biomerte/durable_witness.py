@@ -6,15 +6,19 @@ reconciled or a newer durable epoch fences the old request.
 """
 import asyncio
 import contextlib
+import logging
 import math
 import re
 import uuid
+from collections import deque
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientTimeout
 
 PROTOCOL = "biomerte-durable-witness/1"
 HASH = re.compile("[0-9a-f]{64}")
+LOG = logging.getLogger(__name__)
 
 
 class WitnessError(ConnectionError):
@@ -51,12 +55,44 @@ class DurableWitness:
         self.url, self.secret = origin.rstrip("/") + "/internal/service-witness/v1", secret
         self.witness_id, self.lease_s, self.timeout = witness_id, lease_s, timeout
         self.boot_id, self.epoch, self.deadline = uuid.uuid4().hex, None, 0
+        # Admission can be revoked early on an explicit conflict. Retain the
+        # independently observed lease expiry for choosing renew vs acquire.
+        self.lease_expires = 0
         self.loaded_epoch = None
+        self.epoch_changes = 0
+        self.last_epoch_change_at = None
+        self.last_refresh_error = None
+        self.failure_log_times = deque()
+        self.refresh_failures = 0
+        coordinator.witness_status = self.status
         self.closed = False
         self.heads, self.pending = {}, {}
         self.lock, self.task = asyncio.Lock(), None
         coordinator.witness_deadline = lambda: 0 if self.closed else self.deadline
         coordinator.publication_pending = lambda service_id: service_id in self.pending
+
+    def status(self):
+        return dict(epoch_changes=self.epoch_changes, last_epoch_change_at=self.last_epoch_change_at,
+                    last_refresh_error=self.last_refresh_error, refresh_failures=self.refresh_failures)
+
+    def _refresh_failed(self, error, started):
+        now = self.coordinator.clock()
+        status = (str(error.status // 100) + "xx" if isinstance(error, WitnessError)
+                  else "timeout" if isinstance(error, asyncio.TimeoutError)
+                  else "transport_error" if isinstance(error, (ClientError, OSError))
+                  else "internal_error")
+        self.refresh_failures += 1
+        elapsed = max(0, now - started)
+        remaining = max(0, self.deadline - now)
+        self.last_refresh_error = dict(at=datetime.now(timezone.utc).isoformat(), status_class=status,
+                                       elapsed_s=elapsed, remaining_s=remaining)
+        # Keep the first failures distinct, bound log volume during an outage.
+        while self.failure_log_times and self.failure_log_times[0] <= now - 60:
+            self.failure_log_times.popleft()
+        if len(self.failure_log_times) < 6:
+            self.failure_log_times.append(now)
+            LOG.warning("Witness refresh failed status_class=%s elapsed_s=%.3f remaining_s=%.3f failures=%d",
+                        status, elapsed, remaining, self.refresh_failures)
 
     def current(self):
         return not self.closed and self.epoch is not None and self.coordinator.clock() < self.deadline
@@ -123,6 +159,10 @@ class DurableWitness:
         deadline = started + remaining  # response latency never extends authority
         if not 0 < remaining <= self.lease_s or self.coordinator.clock() >= deadline:
             raise WitnessError()
+        if not acquiring and lease["epoch"] != self.epoch:
+            self.deadline = 0
+            raise WitnessError(409)
+        self.lease_expires = deadline
         new_epoch = lease["epoch"] != self.loaded_epoch
         if new_epoch:
             self.deadline = 0
@@ -131,7 +171,12 @@ class DurableWitness:
             if self.coordinator.clock() >= deadline:
                 raise WitnessError()
             self.heads = heads
+            previous = self.loaded_epoch
             self.loaded_epoch = self.epoch
+            self.last_epoch_change_at = datetime.now(timezone.utc).isoformat()
+            self.epoch_changes += 1
+            LOG.warning("Witness epoch changed old=%s new=%d reason=%s", previous, self.epoch,
+                     "startup" if previous is None else "lease_expired")
             self.pending.clear()  # old delayed mutations are fenced by D1's new epoch
             self.coordinator.boot_epoch = self.boot_id + "-" + str(self.epoch)
             self.coordinator.boot_until = self.coordinator.clock() + max(
@@ -139,6 +184,7 @@ class DurableWitness:
             for item in self.coordinator.services.values():
                 item["grant"] = None
                 item["reason"] = "restart_grace"
+                self.coordinator._placement_changed(item)
         self.deadline = deadline
 
     def head(self, service_id):
@@ -222,9 +268,14 @@ class DurableWitness:
         async with self.lock:
             if self.closed:
                 raise WitnessError()
-            await self._lease(not self.current())
-            for service_id in list(self.pending):
-                await self._commit_pending(service_id)
+            started = self.coordinator.clock()
+            try:
+                await self._lease(self.epoch is None or started >= self.lease_expires)
+                for service_id in list(self.pending):
+                    await self._commit_pending(service_id)
+            except Exception as error:
+                self._refresh_failed(error, started)
+                raise
 
     async def loop(self):
         while True:
@@ -233,8 +284,7 @@ class DurableWitness:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # No exception/body/credential logging. The deadline and pending
-                # barriers preserve authority while the transport recovers.
+                # refresh() records a sanitized diagnostic for this attempt.
                 pass
             await asyncio.sleep(min(2, self.lease_s / 4))
 

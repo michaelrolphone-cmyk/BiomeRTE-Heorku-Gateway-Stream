@@ -17,6 +17,11 @@ def build_config(environ=None, *, deployment_dir=None):
         raise ValueError('STREAM_ROUTER_SECRET must be at least 32 characters')
     directory = REPOSITORY_ROOT if deployment_dir is None else pathlib.Path(deployment_dir)
     deployment = json.loads((directory/'controllers.json').read_text())
+    source_version = (env.get('HEROKU_BUILD_COMMIT') or env.get('HEROKU_SLUG_COMMIT')
+                      or env.get('SOURCE_VERSION'))
+    commit_file = directory / 'build-commit'
+    if not source_version and commit_file.is_file():
+        source_version = commit_file.read_text().strip() or None
     configured = env.get('CONTROLLER_NODE_ID', '')
     nodes = env.get('CONTROLLER_NODE_IDS', '').split(',') if env.get('CONTROLLER_NODE_IDS') else deployment['authorities']
     if len(configured)==64 and all(c in '0123456789abcdef' for c in configured):
@@ -26,6 +31,8 @@ def build_config(environ=None, *, deployment_dir=None):
     witness = deployment_witness_config(env, coordinator_key(secret),
         directory / FILE_NAME, parent_secret=secret)
     return dict(witness, **{'listen':'0.0.0.0', 'port':int(env.get('PORT','8751')),
+        'heroku_gateway':{'commit':source_version,
+                          'image_digest':env.get('HEROKU_IMAGE_DIGEST') or env.get('BIOME_IMAGE_DIGEST')},
         'secrets':{node:secret for node in nodes},
         'service_manifests':deployment.get('service_manifests', []),
         'rover_authority':deployment.get('rover_authority'),
