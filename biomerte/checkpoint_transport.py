@@ -389,7 +389,9 @@ class CheckpointWorkers:
                             (not link["legacy"] and reply.get("service_id") != service_id) or
                             ("service_id" in reply and reply["service_id"] != service_id) or
                             type(reply.get("status")) is not int or
-                            reply["status"] not in REPLY_STATUSES):
+                            (reply["status"] not in REPLY_STATUSES and
+                             not (reply["status"] == 507 and pending["operation"] in (
+                                 "checkpoint.put", "checkpoint.chunk.put", "checkpoint.chunk.put_many")))):
                         continue
                     if reply["status"] == 200:
                         checkpoint = reply.get("checkpoint")

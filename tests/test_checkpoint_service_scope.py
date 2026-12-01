@@ -226,6 +226,39 @@ class CheckpointServiceScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await get(owner),200)
         self.helpers.rpc.assert_awaited_with(owner,"checkpoint.get",service,checkpoint=ref,binding=None)
 
+    async def test_storage_full_refusals_finish_scoped_writes_without_witnessing(self):
+        from biomerte.service_coordinator import grant_binding
+        service = "controller"
+        current = grant_binding(self.coordinator.services[service]["grant"])
+        heartbeat(self.coordinator, self.specs[service], "pi")
+        peer = dict(worker_id="pi",worker_incarnation="boot1")
+        ws = await self.client.ws_connect(self.base+"/service-worker/pi/connect",headers=self.headers)
+        self.addAsyncCleanup(ws.close)
+        await ws.send_json(dict(type="register",service_id=service,**peer))
+        self.assertEqual((await ws.receive_json(timeout=1))["type"],"registered")
+        ref = self.reference(service)
+        async def refuse():
+            request = await ws.receive_json(timeout=1)
+            reply = self.result(request,service,status=507, result={"durable":False})
+            await ws.send_json(reply)
+        async def replicate():
+            async with self.client.post(self.base+"/api/service-checkpoints/replicate",headers=self.headers,
+                                        json=dict(binding=current,local_durable=True,targets=[peer],
+                                                  checkpoint=dict(ref,package={}))) as response:
+                return response.status
+        task = asyncio.create_task(replicate())
+        await refuse()
+        self.assertEqual(await task,507)
+        self.assertIsNone(self.helpers.head(service))
+        for op in ("checkpoint.chunk.put", "checkpoint.chunk.put_many", "checkpoint.chunk.get"):
+            task = asyncio.create_task(self.helpers.rpc(peer,op,service,binding=current))
+            await refuse()
+            if op.endswith(".get"):
+                with self.assertRaises(web.HTTPServiceUnavailable):
+                    await task
+            else:
+                self.assertEqual((await task)["status"],507)
+
     async def test_same_scope_duplicate_cannot_replace_either_current_connection(self):
         relay = await self.legacy()
         controller = await self.scoped("controller")
