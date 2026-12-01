@@ -162,6 +162,70 @@ class CheckpointServiceScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reference("controller"), (await task)["checkpoint"])
         self.assertEqual({}, self.helpers.pending)
 
+    async def test_recent_offer_enables_push_without_changing_exact_retained_head(self):
+        from unittest.mock import Mock
+        service = "controller"
+        binding = dict(service_id=service, worker_id="pi", worker_incarnation="owner",
+                       boot_epoch=self.coordinator.boot_epoch, grant_token="one", manifest_revision="r")
+        def offer(n):
+            return dict(type="checkpoint.catch_up", service_id=service, boot_epoch=binding["boot_epoch"],
+                        binding=binding, checkpoint=dict(service_id=service, sequence=n, digest=f"{n:064x}"))
+        old, head = offer(1), offer(14)
+        self.helpers.catchup_head = Mock(return_value=old)
+        socket = await self.client.ws_connect(self.base + "/service-worker/mac/connect", headers=self.headers)
+        self.addAsyncCleanup(socket.close)
+        await socket.send_json(dict(type="register", service_id=service, pull_catchup=True, **self.worker))
+        self.assertEqual((await socket.receive_json(timeout=1))["type"], "registered")
+        self.assertEqual(await socket.receive_json(timeout=1), old)
+        self.helpers.catchup_head.return_value = head
+        self.helpers.offer_catchup(head)
+        self.assertEqual(await socket.receive_json(timeout=1), head)
+        link = self.helpers.links[("mac",service)]
+        record = dict(type="checkpoint.caught_up", service_id=service, binding=binding, checkpoint=old["checkpoint"])
+        for invalid in (dict(record, checkpoint=offer(7)["checkpoint"]), dict(record, binding=dict(binding, grant_token="old")),
+                        dict(record, checkpoint=dict(old["checkpoint"], sequence=True)), dict(record, service_id="foreign")):
+            self.helpers.caught_up(link, invalid)
+            self.assertNotIn("push_base", link)
+        await socket.send_json(record)
+        await self.eventually(lambda: link.get("push_base") == old["checkpoint"])
+        self.assertIsNone(link["retained_head"])
+        self.assertEqual(self.helpers.heads, {})
+        async with self.client.post(self.base+"/api/service-checkpoints/status",headers=self.headers,
+                                    json=dict(service_id=service,workers=[],membership_only=True)) as response:
+            row = (await response.json())["workers"][0]
+        self.assertTrue(row["catching_up"])
+        self.assertTrue(row["eligible_for_push"])
+        self.assertEqual(row["push_base"], old["checkpoint"])
+        self.assertFalse(self.helpers.recently_offered(link, dict(head,binding=dict(binding,grant_token="new")), old["checkpoint"]))
+        self.clock.advance(91)
+        self.assertFalse(self.helpers.recently_offered(link, head, old["checkpoint"]))
+        for sequence in range(20,90):
+            self.helpers.remember_offer(link,offer(sequence))
+        self.assertEqual(len(link["recent_offers"]),64)
+        self.assertFalse(self.helpers.recently_offered(link,head,offer(20)["checkpoint"]))
+        self.assertFalse(self.helpers.recently_offered(dict(link,offered_binding=None),head,offer(88)["checkpoint"]))
+
+    async def test_scoped_get_requires_the_supplied_grant_to_own_the_requested_helper(self):
+        from biomerte.service_coordinator import grant_binding
+        from unittest.mock import AsyncMock
+        service = "controller"
+        current = grant_binding(self.coordinator.services[service]["grant"])
+        ref = self.reference(service)
+        owner = {key:current[key] for key in ("worker_id","worker_incarnation")}
+        self.helpers.rpc = AsyncMock(return_value={"status": 200})
+        async def get(worker, **extra):
+            async with self.client.post(self.base+"/api/service-checkpoints/get",headers=self.headers,
+                                        json=dict(service_id=service,worker=worker,checkpoint=ref,**extra)) as res:
+                return res.status
+        self.assertEqual(await get(owner,binding=current),200)
+        self.helpers.rpc.assert_awaited_once_with(owner,"checkpoint.get",service,checkpoint=ref,binding=current)
+        self.assertEqual(await get(dict(owner,worker_id="pi"),binding=current),409)
+        self.assertEqual(await get(owner,binding=dict(current,grant_token="revoked")),409)
+        self.assertEqual(await get(owner,binding=None),409)
+        self.assertEqual(self.helpers.rpc.await_count,1)
+        self.assertEqual(await get(owner),200)
+        self.helpers.rpc.assert_awaited_with(owner,"checkpoint.get",service,checkpoint=ref,binding=None)
+
     async def test_same_scope_duplicate_cannot_replace_either_current_connection(self):
         relay = await self.legacy()
         controller = await self.scoped("controller")

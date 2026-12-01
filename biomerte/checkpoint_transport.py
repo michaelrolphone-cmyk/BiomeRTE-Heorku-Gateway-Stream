@@ -11,6 +11,7 @@ import ipaddress
 import json
 import re
 import uuid
+from collections import deque
 from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
@@ -23,6 +24,8 @@ PROTOCOL = "biomerte-service-checkpoint/1"
 BLOCK_BYTES = 256 * 1024
 BATCH_BYTES = 4 * BLOCK_BYTES
 BATCH_BLOCKS = 256
+MAX_CATCHUP_OFFERS = 64
+CATCHUP_OFFER_SECONDS = 90
 
 
 def chunk_digest(value):
@@ -237,6 +240,58 @@ class CheckpointWorkers:
         return bool(head and link.get("pull_catchup") and link["key"][0] != head["binding"]["worker_id"]
                     and link.get("retained_head") != head["checkpoint"])
 
+    def remember_offer(self, link, offer):
+        if link.get("offered_binding") != offer["binding"]:
+            link["offered_binding"] = dict(offer["binding"])
+            link["recent_offers"] = deque(maxlen=MAX_CATCHUP_OFFERS)
+            link.pop("push_base", None)
+        offers = link["recent_offers"]
+        now = self.coordinator.clock()
+        while offers and offers[0][1] <= now:
+            offers.popleft()
+        ref = offer["checkpoint"]
+        if not offers or offers[-1][0] != ref:
+            offers.append((ref, now + CATCHUP_OFFER_SECONDS))
+
+    def recently_offered(self, link, head, ref):
+        if not head or not isinstance(ref, dict) or link.get("offered_binding") != head["binding"]:
+            return False
+        now = self.coordinator.clock()
+        return any(offered == ref and expires > now for offered, expires in link["recent_offers"])
+
+    def caught_up(self, link, reply):
+        service = link["service_id"]
+        head = self.catchup_head(service)
+        if (not self._current(link["key"], link, service) or not self.needs_catchup(link, head)
+                or reply.get("binding") != head["binding"] or reply.get("service_id") != service):
+            return
+        ref = reply.get("checkpoint")
+        if not isinstance(ref, dict) or set(ref) != {"service_id", "sequence", "digest"}:
+            return
+        try:
+            ref = checkpoint_identity(ref, service)
+        except ValueError:
+            return
+        exact = ref == head["checkpoint"]
+        if exact:
+            link["retained_head"] = head["checkpoint"]
+        if self.recently_offered(link, head, ref):
+            # The authenticated helper retained an actual recent offer under this
+            # grant. Use its exact ref to attempt a new push, never as a current ACK.
+            previous = link.get("push_base")
+            if not previous or previous["sequence"] < ref["sequence"]:
+                link["push_base"] = dict(ref)
+            elif not exact:
+                return
+        elif not exact:
+            # A socket write may yield under backpressure after the peer has
+            # already replied. Admit the receipt only once the write succeeds.
+            sending = link.get("sending_offer")
+            if sending and sending["binding"] == head["binding"] and sending["checkpoint"] == ref:
+                link["early_receipt"] = dict(binding=head["binding"], checkpoint=ref, service_id=service)
+            return
+        self.membership_changed(service, exclude=link)
+
     def offer_catchup(self, head):
         # Coalesce head changes while a socket write is stalled.
         if not head:
@@ -245,10 +300,18 @@ class CheckpointWorkers:
             try:
                 while link.get("offer"):
                     value = link.pop("offer")
+                    link["sending_offer"] = value
                     await link["socket"].send_json(value)
+                    self.remember_offer(link, value)
+                    link.pop("sending_offer")
+                    early = link.pop("early_receipt", None)
+                    if early:
+                        self.caught_up(link, early)
             except (ConnectionError, RuntimeError):
                 pass
             finally:
+                link.pop("sending_offer", None)
+                link.pop("early_receipt", None)
                 link.pop("offering", None)
         for link in self.links.values():
             if link["service_id"] == head["service_id"] and self.needs_catchup(link, head):
@@ -313,13 +376,7 @@ class CheckpointWorkers:
                     if not isinstance(reply, dict):
                         continue
                     if reply.get("type") == "checkpoint.caught_up":
-                        head = self.catchup_head(service_id)
-                        if (self.links.get(slot) is link and self.needs_catchup(link, head)
-                                and reply.get("checkpoint") == head["checkpoint"]
-                                and reply.get("binding") == head["binding"]
-                                and reply.get("service_id") == service_id):
-                            link["retained_head"] = head["checkpoint"]
-                            self.membership_changed(service_id, exclude=link)
+                        self.caught_up(link, reply)
                         continue
                     pending = self.pending.get(service_id, {}).get(reply.get("id"))
                     if (not pending or pending["link"] is not link or
@@ -562,8 +619,14 @@ class CheckpointWorkers:
                                          headers={"Cache-Control": "no-store"})
             if operation == "get":
                 identity = checkpoint_identity(body.get("checkpoint"), service_id)
-                reply = await self.rpc(body.get("worker"), "checkpoint.get", service_id,
-                                       checkpoint=identity)
+                worker = body.get("worker")
+                current = body.get("binding")
+                if "binding" in body and (not isinstance(current, dict) or current.get("service_id") != service_id
+                        or worker_identity(worker) != (current.get("worker_id"), current.get("worker_incarnation"))
+                        or not self.coordinator.validate_preparation(current)["valid"]):
+                    raise web.HTTPConflict(text="Checkpoint transfer requires the current owner grant")
+                reply = await self.rpc(worker, "checkpoint.get", service_id,
+                                       checkpoint=identity, binding=current)
                 return web.json_response(reply, status=reply["status"],
                                          headers={"Cache-Control": "no-store"})
             workers = body.get("workers")
@@ -585,6 +648,9 @@ class CheckpointWorkers:
                         value["checkpoint_lan"] = link["checkpoint_lan"]
                     if self.needs_catchup(link, catchup):
                         value["catching_up"] = True
+                        base = link.get("push_base")
+                        if self.recently_offered(link, catchup, base):
+                            value.update(eligible_for_push=True, push_base=base)
                 return value
             if body.get("membership_only") is True:
                 if body.get("workers") != []:
