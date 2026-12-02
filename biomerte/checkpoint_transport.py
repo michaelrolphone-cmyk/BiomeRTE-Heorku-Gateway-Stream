@@ -104,6 +104,100 @@ def checkpoint_identity(value, service_id):
     return {key: value[key] for key in ("service_id", "sequence", "digest")}
 
 
+def receipt_read(body, binding):
+    """Carry the owner's signed-target hint; the enrolled owner verifies the standby proof."""
+    offered, basis = body.get("offered_checkpoint"), body.get("receipt_basis")
+    if worker_identity(body.get("worker")) != (binding["worker_id"], binding["worker_incarnation"]):
+        raise web.HTTPConflict(text="Checkpoint transfer requires the current owner grant")
+    service = binding["service_id"]
+    if checkpoint_identity(offered, service) != offered:
+        raise ValueError("Exact offered checkpoint required")
+    options = {"offered_checkpoint": offered}
+    if basis is None:
+        return options, None
+    if not isinstance(basis, dict) or set(basis) != {"summary", "proof"}:
+        raise ValueError("Expected receipt basis and proof")
+    chunk_digest(basis["proof"])
+    summary = basis["summary"]
+    if (not isinstance(summary, dict) or set(summary) != {"base", "buckets"} or
+            len(json.dumps(summary, separators=(",", ":")).encode()) > 129 * 1024):
+        raise ValueError("Bounded receipt summary required")
+    base, buckets = summary["base"], summary["buckets"]
+    if (checkpoint_identity(base, service) != base or base["sequence"] >= offered["sequence"] or
+            not isinstance(buckets, dict) or not 1 <= len(buckets) <= 8):
+        raise ValueError("Earlier same-service base and bounded receipt buckets required")
+    spans = {}
+    for prefix, rows in buckets.items():
+        if (not re.fullmatch("[0-9a-f]{2}", prefix) or not isinstance(rows, list)
+                or not 1 <= len(rows) <= 384):
+            raise ValueError("Invalid receipt bucket")
+        by_digest = {}
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != 4 or not isinstance(row[0], str)
+                    or not re.fullmatch("[0-9a-f]{32}", row[0])
+                    or type(row[2]) is not int or type(row[3]) is not int
+                    or row[2] < 0 or not 0 < row[3] <= BLOCK_BYTES - row[2]):
+                raise ValueError("Invalid receipt summary range")
+            by_digest.setdefault(chunk_digest(row[1]), []).append((row[2], row[2] + row[3]))
+        spans[prefix] = {}
+        for key, intervals in by_digest.items():
+            merged = []
+            for start, end in sorted(intervals):
+                if merged and start <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            spans[prefix][key] = merged
+    options["receipt_basis"] = basis
+    return options, (base, spans)
+
+
+def read_result(blocks, expected, receipt_ranges):
+    """Full blocks are hash checked here. The receiving helper verifies each expanded copy digest."""
+    if not isinstance(blocks, list) or len(blocks) != len(expected):
+        raise ValueError("Incomplete block batch")
+    result = []
+    for block, (key, size) in zip(blocks, expected):
+        if (not isinstance(block, dict) or block.get("digest") != key or
+                ("bytes" in block and (type(block["bytes"]) is not int or block["bytes"] != size))):
+            raise ValueError("Wrong returned block descriptor")
+        if "copy_v1" not in block:
+            full = chunk_payload(block, data=True)
+            if full["bytes"] != size:
+                raise ValueError("Wrong returned block size")
+            result.append(full)
+            continue
+        if (not receipt_ranges or set(block) != {"digest", "bytes", "basis", "receipt_prefix", "copy_v1"}
+                or checkpoint_identity(block["basis"], receipt_ranges[0]["service_id"]) != receipt_ranges[0]
+                or block["basis"] != receipt_ranges[0] or not isinstance(block["receipt_prefix"], str)
+                or block["receipt_prefix"] not in receipt_ranges[1]):
+            raise ValueError("Unnegotiated receipt copy")
+        parts = block["copy_v1"]
+        if not isinstance(parts, list) or not 1 <= len(parts) <= 64:
+            raise ValueError("Invalid receipt copy")
+        allowed = receipt_ranges[1][block["receipt_prefix"]]
+        total = 0
+        for part in parts:
+            if isinstance(part, str):
+                if not part or len(part) > ((16 * 1024 + 2) // 3) * 4:
+                    raise ValueError("Invalid receipt literal")
+                length = len(base64.b64decode(part, validate=True))
+                if not 0 < length <= 16 * 1024:
+                    raise ValueError("Invalid receipt literal")
+            else:
+                if (not isinstance(part, list) or len(part) != 3 or type(part[1]) is not int
+                        or type(part[2]) is not int or part[2] <= 0
+                        or not any(lo <= part[1] and part[1] + part[2] <= hi
+                                   for lo, hi in allowed.get(chunk_digest(part[0]), ()))):
+                    raise ValueError("Copy outside negotiated receipt ranges")
+                length = part[2]
+            total += length
+        if total != size:
+            raise ValueError("Wrong expanded receipt size")
+        result.append(block)
+    return result
+
+
 def worker_identity(value):
     if (not isinstance(value, dict) or
             set(value) != {"worker_id", "worker_incarnation"} or
@@ -487,9 +581,8 @@ class CheckpointWorkers:
                                                    for ack, (key, size) in zip(receipts, expected))):
                                     continue
                             elif pending["operation"] == "checkpoint.chunk.get_many":
-                                blocks = await asyncio.to_thread(chunk_batch, result.get("blocks"))
-                                if [(block["digest"], block["bytes"]) for block in blocks] != pending["expected_blocks"]:
-                                    continue
+                                result["blocks"] = await asyncio.to_thread(read_result, result.get("blocks"),
+                                    pending["expected_blocks"], pending["receipt_ranges"])
                             elif pending["operation"] == "checkpoint.chunk.get":
                                 actual_chunk = chunk_payload(result, data=True)
                                 if (type(result.get("bytes")) is not int or
@@ -517,7 +610,7 @@ class CheckpointWorkers:
         return socket
 
     async def rpc(self, worker, operation, service_id, *, binding=None, checkpoint=None,
-                  chunk=None, digests=None, blocks=None):
+                  chunk=None, digests=None, blocks=None, read_options=None, receipt_ranges=None):
         key = worker_identity(worker)
         link = self.links.get((key[0], service_id))
         if not link or link["key"] != key or not self._current(key, link, service_id):
@@ -532,13 +625,15 @@ class CheckpointWorkers:
         requests = self.pending.setdefault(service_id, {})
         requests[identity] = dict(link=link, future=future, boot_epoch=epoch,
             binding=binding, checkpoint=expected, operation=operation, service_id=service_id,
-            chunk=chunk, digests=digests,
+            chunk=chunk, digests=digests, receipt_ranges=receipt_ranges,
             expected_blocks=[(item["digest"], item["bytes"]) for item in blocks] if blocks else None)
         try:
             message = dict(type=operation, id=identity,
                 worker_id=key[0], worker_incarnation=key[1], boot_epoch=epoch,
                 service_id=service_id, binding=binding, checkpoint=checkpoint,
                 chunk=chunk, digests=digests)
+            if read_options:
+                message.update(read_options)
             if blocks is None:
                 await link["socket"].send_json(message)
             else:
@@ -565,7 +660,7 @@ class CheckpointWorkers:
         authorize_coordinator(request, self.coordinator)
         try:
             operation = request.match_info["operation"]
-            if operation == "chunk-put-many":
+            if operation in ("chunk-put-many", "chunk-get-many"):
                 raw = await request.clone(client_max_size=2 * BATCH_BYTES).read()
                 body = await asyncio.to_thread(json.loads, raw)
             else:
@@ -689,11 +784,14 @@ class CheckpointWorkers:
                         not self.coordinator.validate_preparation(binding)["valid"]):
                     raise web.HTTPConflict(text="Current complete preparation grant required")
                 chunk, digests, blocks = None, None, None
+                options, ranges = None, None
                 if operation == "chunk-put-many":
                     blocks = await asyncio.to_thread(chunk_batch, body.get("blocks"))
                 elif operation == "chunk-get-many":
                     sizes = block_descriptors(body.get("blocks"))
                     blocks = [dict(digest=key, bytes=size) for key, size in sizes.items()]
+                    if body.get("offered_checkpoint") is not None or body.get("receipt_basis") is not None:
+                        options, ranges = await asyncio.to_thread(receipt_read, body, binding)
                 elif operation == "chunk-missing":
                     digests = chunk_keys(body.get("digests"))
                 else:
@@ -701,7 +799,8 @@ class CheckpointWorkers:
                 wire_op = ("checkpoint.chunk." + operation.split("-")[1] + "_many" if blocks is not None
                            else "checkpoint." + operation.replace("-", "."))
                 reply = await self.rpc(body.get("worker"), wire_op, service_id,
-                    binding=binding, chunk=chunk, digests=digests, blocks=blocks)
+                    binding=binding, chunk=chunk, digests=digests, blocks=blocks,
+                    read_options=options, receipt_ranges=ranges)
                 return web.json_response(reply, status=reply["status"],
                                          headers={"Cache-Control": "no-store"})
             if operation == "get":
@@ -712,8 +811,10 @@ class CheckpointWorkers:
                         or worker_identity(worker) != (current.get("worker_id"), current.get("worker_incarnation"))
                         or not self.coordinator.validate_preparation(current)["valid"]):
                     raise web.HTTPConflict(text="Checkpoint transfer requires the current owner grant")
-                reply = await self.rpc(worker, "checkpoint.get", service_id,
-                                       checkpoint=identity, binding=current)
+                options = dict(checkpoint=identity, binding=current)
+                if current and body.get("receipt_copy_v1") is True:
+                    options["read_options"] = {"receipt_copy_v1": True}
+                reply = await self.rpc(worker, "checkpoint.get", service_id, **options)
                 return web.json_response(reply, status=reply["status"],
                                          headers={"Cache-Control": "no-store"})
             workers = body.get("workers")
