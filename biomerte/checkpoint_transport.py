@@ -245,6 +245,7 @@ class CheckpointWorkers:
             link["offered_binding"] = dict(offer["binding"])
             link["recent_offers"] = deque(maxlen=MAX_CATCHUP_OFFERS)
             link.pop("push_base", None)
+            link.pop("pulling", None)
         offers = link["recent_offers"]
         now = self.coordinator.clock()
         while offers and offers[0][1] <= now:
@@ -275,7 +276,8 @@ class CheckpointWorkers:
         exact = ref == head["checkpoint"]
         if exact:
             link["retained_head"] = head["checkpoint"]
-        if self.recently_offered(link, head, ref):
+        if self.recently_offered(link, head, ref) or (
+                link.get("offered_binding") == head["binding"] and link.get("pulling") == ref):
             # The authenticated helper retained an actual recent offer under this
             # grant. Use its exact ref to attempt a new push, never as a current ACK.
             previous = link.get("push_base")
@@ -377,6 +379,15 @@ class CheckpointWorkers:
                         continue
                     if reply.get("type") == "checkpoint.caught_up":
                         self.caught_up(link, reply)
+                        continue
+                    if reply.get("type") == "checkpoint.pulling":
+                        # Pin only one issued offer on this authenticated socket.
+                        # A slow pull may outlive our rolling offer history.
+                        head = self.catchup_head(service_id)
+                        ref = reply.get("checkpoint")
+                        if (head and reply.get("service_id") == service_id and reply.get("binding") == head["binding"]
+                                and self.recently_offered(link, head, ref)):
+                            link["pulling"] = ref
                         continue
                     pending = self.pending.get(service_id, {}).get(reply.get("id"))
                     if (not pending or pending["link"] is not link or
@@ -651,7 +662,7 @@ class CheckpointWorkers:
                     if self.needs_catchup(link, catchup):
                         value["catching_up"] = True
                         base = link.get("push_base")
-                        if self.recently_offered(link, catchup, base):
+                        if base and link.get("offered_binding") == catchup["binding"]:
                             value.update(eligible_for_push=True, push_base=base)
                 return value
             if body.get("membership_only") is True:
