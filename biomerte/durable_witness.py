@@ -155,9 +155,13 @@ class DurableWitness:
                     for key in ("server_now", "expires_at", "ready_at", "max_grant_s"))
                 or lease["max_grant_s"] != self.coordinator.max_lease_ttl_s):
             raise WitnessError()
-        remaining = lease["expires_at"] - lease["server_now"]
+        # The issuer adds the duration to its clock. Subtracting the two
+        # resulting floats can produce a value one ULP above the issued TTL.
+        if lease["expires_at"] > lease["server_now"] + self.lease_s:
+            raise WitnessError()
+        remaining = min(self.lease_s, lease["expires_at"] - lease["server_now"])
         deadline = started + remaining  # response latency never extends authority
-        if not 0 < remaining <= self.lease_s or self.coordinator.clock() >= deadline:
+        if remaining <= 0 or self.coordinator.clock() >= deadline:
             raise WitnessError()
         if not acquiring and lease["epoch"] != self.epoch:
             self.deadline = 0

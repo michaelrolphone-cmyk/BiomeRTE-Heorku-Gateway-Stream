@@ -268,6 +268,7 @@ class CheckpointWorkers:
         return dict(socket=socket, key=key, service_id=service_id,
                     boot_epoch=epoch, legacy=legacy, checkpoint_lan=lan_endpoint(value.get("checkpoint_lan")),
                     membership_updates=value.get("membership_updates") is True,
+                    scoped_checkpoint_gc=not legacy and value.get("scoped_checkpoint_gc") is True,
                     pull_catchup=value.get("pull_catchup") is True, retained_head=None)
 
     def catchup_head(self, service_id):
@@ -664,10 +665,13 @@ class CheckpointWorkers:
                     if link and link["key"] == worker_identity(target):
                         link["retained_head"] = identity
                 self.offer_catchup(self.catchup_head(service_id))
-                if package and package.get("payload", {}).get("state", {}).get("format") == "biomerte-controller-state/1":
-                    # This authenticated notification only permits local payload
-                    # GC after head publication. It is not another commit vote.
-                    for target in targets:
+                state = (package or {}).get("payload", {}).get("state", {})
+                for target in targets:
+                    link = self.links.get((target["worker_id"], service_id))
+                    if state.get("format") == "biomerte-controller-state/1" or (
+                            isinstance(state.get("records"), list) and link and link.get("scoped_checkpoint_gc")):
+                        # Old scoped replicas can have a large backlog. Only
+                        # notify receivers that support bounded reclamation.
                         self.collect_after_publication(target, binding, identity)
                 return web.json_response(dict(protocol=PROTOCOL, binding=binding,
                     checkpoint=identity, head=self.heads[service_id], acknowledgements=acknowledgements,
