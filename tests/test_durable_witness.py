@@ -80,6 +80,21 @@ class DurableWitnessTests(unittest.IsolatedAsyncioTestCase):
         client.request = self.metadata.request
         return client
 
+    async def test_exact_issued_duration_at_float_boundary(self):
+        now = 8.002
+        duration = 120
+        self.assertGreater((now + duration) - now, duration)
+        client = DurableWitness(None, self.coordinator, "https://gateway.test", "w" * 48, lease_s=duration)
+        lease = dict(witness=client.witness_id, boot_id=client.boot_id, epoch=1,
+                     server_now=now, ready_at=now, expires_at=now + duration,
+                     max_grant_s=self.coordinator.max_lease_ttl_s)
+        client.request = AsyncMock(side_effect=[{"lease": lease}, {"heads": [], "next": None}])
+        await client.refresh()
+        self.assertEqual(client.deadline, self.clock() + duration)
+        client.request = AsyncMock(return_value={"lease": dict(lease, expires_at=now + duration + .01)})
+        with self.assertRaises(WitnessError):
+            await client.refresh()
+
     async def test_compact_and_full_publications_share_the_same_lineage_and_retry(self):
         await self.witness.commit(packet(1, "a" * 64))
         target = dict(service_id="example", sequence=2, digest="b"*64, scope_digest=SCOPE)
