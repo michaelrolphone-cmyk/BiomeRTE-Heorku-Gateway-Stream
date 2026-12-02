@@ -186,6 +186,12 @@ class CheckpointServiceScopeTests(unittest.IsolatedAsyncioTestCase):
                         dict(record, checkpoint=dict(old["checkpoint"], sequence=True)), dict(record, service_id="foreign")):
             self.helpers.caught_up(link, invalid)
             self.assertNotIn("push_base", link)
+        await socket.send_json(dict(record, type="checkpoint.pulling"))
+        await self.eventually(lambda: link.get("pulling") == old["checkpoint"])
+        self.clock.advance(144)
+        heartbeat(self.coordinator, self.specs[service], "mac")
+        self.assertFalse(self.helpers.recently_offered(link, head, old["checkpoint"]))
+        self.assertNotIn("push_base", link)
         await socket.send_json(record)
         await self.eventually(lambda: link.get("push_base") == old["checkpoint"])
         self.assertIsNone(link["retained_head"])
