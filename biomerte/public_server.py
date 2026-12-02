@@ -4,6 +4,7 @@ import signal
 from aiohttp import ClientSession, web, WSMsgType
 from .stream_router import Router, _inspect, service_routes
 from .rover_transport import Ingress
+from .s3_ingress import WorkspaceIngress, content_encoding
 from .authority_transport import Authorities
 from .service_coordinator import Coordinator
 from .service_transport import ServiceAuthorities
@@ -38,6 +39,7 @@ def application(config):
     if not inspect.startswith('https://'):
         raise ValueError('Authenticated HTTPS stream.inspect URL required')
     ingress = Ingress(next(iter(secrets.values())))
+    workspace = WorkspaceIngress(next(iter(secrets.values())))
     coordinator = Coordinator(
         config.get('service_coordinator_secret', next(iter(secrets.values()))),
         max_lease_ttl_s=config.get('service_coordinator_max_lease_ttl_s', 30),
@@ -73,7 +75,7 @@ def application(config):
     owner=config.get('router_owner','hosted')
     if owner not in ('hosted','mac_bridge'):
         raise ValueError('Unknown native session owner')
-    app = web.Application(client_max_size=0)
+    app = web.Application(client_max_size=0, middlewares=[content_encoding], handler_args={'auto_decompress':False})
     async def watch_capability_demand(app):
         task = asyncio.create_task(service_demand.watch(coordinator, services))
         try:
@@ -95,6 +97,7 @@ def application(config):
             'service_checkpoint_workers':sorted({worker for worker, service in checkpoints.links}),
             'service_durable_witness_ready':durable.current() if durable else None,
             'service_durable_checkpoint_refs':len(durable.heads) if durable else None,
+            'workspace_s3_connected':workspace.link is not None and not workspace.link.closed,
             'rover_bridge':ingress.link is not None,
             'session_owner':owner,
             'telemetry_header_limit_bytes':None,'telemetry_packet_limit_bytes':None,
@@ -119,6 +122,7 @@ def application(config):
     coordinator.mount(app)
     services.mount(app)
     checkpoints.mount(app)
+    workspace.mount(app)
     ingress.mount(app)
     authorities.mount(app)
     app.router.add_get('/{session:[a-f0-9]{32}}/{lane:[a-z_]+}', stream)
@@ -129,6 +133,8 @@ def application(config):
                 await durable.session.close()
         uplink = ingress.link
         closes = [authorities.close(), services.close(), checkpoints.close()]
+        if workspace.link is not None:
+            closes.append(workspace.link.close(code=1001, message=b'Gateway stopped'))
         if uplink is not None:
             closes.append(uplink.close(code=1001, message=b'Gateway stopped'))
         await asyncio.gather(*closes)
