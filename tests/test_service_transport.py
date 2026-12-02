@@ -739,6 +739,116 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
             boot_epoch=request["boot_epoch"], binding=request["binding"], status=200,
             service_id=request["service_id"], checkpoint=None, result=result))
 
+    def receipt_pull(self):
+        prior = b"the previous verified receipt"
+        source = hashlib.sha256(prior).hexdigest()
+        message = prior + b"!"
+        descriptor = dict(digest=hashlib.sha256(message).hexdigest(), bytes=len(message))
+        base = dict(service_id="example", sequence=1, digest="b" * 64)
+        target = dict(service_id="example", sequence=2, digest="c" * 64)
+        rows = [["1" * 32, source, 0, 10], ["2" * 32, source, 10, len(prior) - 10]]
+        basis = dict(summary=dict(base=base, buckets={"ab": rows}), proof="d" * 64)
+        body = dict(service_id="example", binding=self.binding,
+                    worker=dict(worker_id="pi", worker_incarnation="boot1"),
+                    offered_checkpoint=target, receipt_basis=basis, blocks=[descriptor])
+        recipe = dict(descriptor, basis=base, receipt_prefix="ab",
+                      copy_v1=[[source, 0, len(prior)], base64.b64encode(b"!").decode()])
+        return body, recipe, message
+
+    async def test_owner_root_negotiation_and_mixed_receipt_read(self):
+        helper = await self.helper_socket(worker="pi")
+        body, recipe, message = self.receipt_pull()
+        common = {k: body[k] for k in ("service_id", "worker", "binding")}
+        root = dict(common, checkpoint=body["offered_checkpoint"], receipt_copy_v1=True)
+        path = "/api/service-checkpoints/"
+        for owner_read in (False, True):
+            request_body = dict(root)
+            if not owner_read:
+                request_body.pop("binding")
+            task = asyncio.create_task(self.post(path + "get", request_body, True))
+            request = await helper.receive_json(timeout=1)
+            self.assertEqual(owner_read, request.get("receipt_copy_v1") is True)
+            await helper.send_json(dict(type="checkpoint_result", id=request["id"], **body["worker"],
+                boot_epoch=request["boot_epoch"], binding=request.get("binding"), status=200,
+                service_id="example", checkpoint=root["checkpoint"],
+                result=dict(package={"signed": True}, receipt_copy_v1=owner_read)))
+            self.assertEqual(owner_read, (await (await task).json())["result"]["receipt_copy_v1"])
+        literal = b"ordinary checkpoint bytes"
+        full = dict(digest=hashlib.sha256(literal).hexdigest(), bytes=len(literal),
+                    data=base64.b64encode(literal).decode())
+        body["blocks"].append({k: full[k] for k in ("digest", "bytes")})
+        task = asyncio.create_task(self.post(path + "chunk-get-many", body, True))
+        request = await helper.receive_json(timeout=1)
+        for k in ("receipt_basis", "offered_checkpoint", "blocks", "binding"):
+            self.assertEqual(body[k], request[k])
+        invalid = [dict(recipe, basis=dict(recipe["basis"], sequence=True)),
+                   dict(recipe, receipt_prefix="de"), dict(recipe, bytes=True),
+                   dict(recipe, copy_v1=[["f" * 64, 0, len(message)]]),
+                   dict(recipe, copy_v1=[[recipe["copy_v1"][0][0], 1, len(message)]]),
+                   dict(recipe, copy_v1=["!"]), dict(recipe, copy_v1=["YQ=="] * 65)]
+        for bad in invalid:
+            await self.chunk_reply(helper, request, {"blocks": [bad, full]})
+        await self.chunk_reply(helper, request, {"blocks": [full, recipe]})
+        await self.chunk_reply(helper, request, {"blocks": [recipe, full]})
+        response = await task
+        self.assertEqual(200, response.status)
+        self.assertEqual([recipe, full], (await response.json())["result"]["blocks"])
+        self.assertFalse(self.helpers.pending)
+
+    async def test_receipt_read_limits_and_owner_scope(self):
+        body, recipe, _ = self.receipt_pull()
+        url = "/api/service-checkpoints/chunk-get-many"
+        self.assertEqual(401, (await self.post(url, body)).status)
+        wrong_worker = dict(worker_id="mac", worker_incarnation="boot1")
+        for change in (dict(worker=wrong_worker), dict(binding=dict(self.binding, grant_token="other"))):
+            self.assertEqual(409, (await self.post(url, dict(body, **change), True)).status)
+        summary = body["receipt_basis"]["summary"]
+        for updates in ({"offered_checkpoint": None}, {"offered_checkpoint": dict(body["offered_checkpoint"], service_id="other")},
+                        {"receipt_basis": dict(summary=summary, proof="bad")},
+                        {"receipt_basis": dict(proof="d"*64, summary=dict(summary, base=body["offered_checkpoint"]))},
+                        {"receipt_basis": dict(proof="d"*64, summary=dict(summary, buckets={"ab": [None] * 385}))},
+                        {"receipt_basis": dict(proof="d"*64, summary=dict(summary, buckets={"ab": [["0"*32, "e"*64, True, 8]]}))},
+                        {"receipt_basis": dict(proof="d"*64, summary=dict(summary, buckets={"ab": ["x" * 133000]}))}):
+            self.assertEqual(400, (await self.post(url, dict(body, **updates), True)).status)
+        self.assertFalse(self.helpers.pending)
+
+    async def test_full_read_fallback_with_or_without_a_standby_basis(self):
+        helper = await self.helper_socket(worker="pi")
+        body, recipe, message = self.receipt_pull()
+        full = dict(body["blocks"][0], data=base64.b64encode(message).decode())
+        for mode in ("legacy", "offered", "negotiated"):
+            request_body = dict(body)
+            if mode != "negotiated":
+                request_body.pop("receipt_basis")
+            if mode == "legacy":
+                request_body.pop("offered_checkpoint")
+            task = asyncio.create_task(self.post("/api/service-checkpoints/chunk-get-many", request_body, True))
+            request = await helper.receive_json(timeout=1)
+            self.assertEqual(mode != "legacy", "offered_checkpoint" in request)
+            self.assertEqual(mode == "negotiated", "receipt_basis" in request)
+            if mode != "negotiated":
+                await self.chunk_reply(helper, request, {"blocks": [recipe]})
+            await self.chunk_reply(helper, request, {"blocks": [dict(full, data="d3Jvbmc=")]})
+            await self.chunk_reply(helper, request, {"blocks": [full]})
+            self.assertEqual([full], (await (await task).json())["result"]["blocks"])
+
+    async def test_multiple_bounded_literals_in_one_copy(self):
+        helper = await self.helper_socket(worker="pi")
+        body, recipe, _ = self.receipt_pull()
+        prior = b"verified history" * 2048
+        before = hashlib.sha256(prior).hexdigest()
+        body["receipt_basis"]["summary"]["buckets"] = {"ab": [["1" * 32, before, 0, len(prior)]]}
+        literal = b"x" * 10240
+        raw = literal + prior + literal
+        descriptor = dict(digest=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
+        body["blocks"] = [descriptor]
+        text = base64.b64encode(literal).decode()
+        recipe.update(descriptor, copy_v1=[text, [before, 0, len(prior)], text])
+        task = asyncio.create_task(self.post("/api/service-checkpoints/chunk-get-many", body, True))
+        request = await helper.receive_json(timeout=1)
+        await self.chunk_reply(helper, request, {"blocks": [recipe]})
+        self.assertEqual([recipe], (await (await task).json())["result"]["blocks"])
+
     async def test_chunk_put_requires_exact_durable_ack_without_recording_a_head(self):
         helper = await self.helper_socket()
         raw = b"bounded fixture"
