@@ -140,12 +140,14 @@ class CheckpointWorkers:
         self.limit = limit
         self.timeout = timeout
         self.heads = {}
+        self.archived_references = {}
         self.head_epoch = coordinator.boot_epoch
         coordinator.checkpoint_head = self.head
 
     def head(self, service_id):
         if self.head_epoch != self.coordinator.boot_epoch:
             self.heads.clear()
+            self.archived_references.clear()
             self.head_epoch = self.coordinator.boot_epoch
         value = self.heads.get(service_id)
         anchor = self.durable_witness.head(service_id) if self.durable_witness else None
@@ -175,6 +177,54 @@ class CheckpointWorkers:
                        and self._current(link["key"], link, service_id)
                        for (worker, scope), link in self.links.items())):
             raise web.HTTPConflict(text="Full checkpoint publication required")
+
+    def _lagging_links(self, binding, base, workers, identity):
+        service = binding["service_id"]
+        links = {link["key"]: link for link in self.links.values()
+                 if self._current(link["key"], link, service)}
+        owner = (binding["worker_id"], binding["worker_incarnation"])
+        if (set(links) != workers | {owner} or not links[owner].get("pull_catchup") or links[owner].get("legacy")
+                or any(not self.needs_catchup(links[key], base)
+                       or links[key].get("legacy") or links[key].get("retained_head") == identity
+                       for key in workers)):
+            raise web.HTTPConflict(text="Standby custody changed; full checkpoint publication required")
+        return links
+
+    def _archived_admission(self, binding, identity, reference, archive):
+        if (not isinstance(archive, dict) or set(archive) != {"archived", "workers"}
+                or archive["archived"] != identity
+                or checkpoint_identity(archive["archived"], binding["service_id"]) != identity
+                or not isinstance(archive["workers"], list) or not archive["workers"]):
+            raise ValueError("Exact archived checkpoint and nonempty standby identities required")
+        workers = {worker_identity(worker) for worker in archive["workers"]}
+        if len(workers) != len(archive["workers"]) or any(key[0] == binding["worker_id"] for key in workers):
+            raise ValueError("Distinct archived catch-up standby identities required")
+        service = binding["service_id"]
+        base = self.catchup_head(service)
+        anchor = self.durable_witness.head(service) if base else None
+        if (not base or not anchor or base["binding"] != binding
+                or anchor.get("scope_digest") != reference["scope_digest"]):
+            raise web.HTTPConflict(text="Witnessed same-grant catch-up base required")
+        if base["checkpoint"] == identity:
+            # A lost response may retry the latest commit. Check the original
+            # base again: a standby that retained it during the CAS is ready.
+            prior = self.archived_references.get(service)
+            if (not prior or prior["identity"] != identity or prior["reference"] != reference
+                    or prior["workers"] != workers or prior["base"]["binding"] != binding):
+                raise web.HTTPConflict(text="Exact archived publication retry required")
+            self._recheck_archived(prior)
+            return prior
+        if (base["checkpoint"]["digest"] != reference["previous_digest"]
+                or base["checkpoint"]["sequence"] >= identity["sequence"]):
+            raise web.HTTPConflict(text="Archived publication does not extend witnessed base")
+        links = self._lagging_links(binding, base, workers, identity)
+        return dict(identity=identity, reference=reference, workers=workers, base=base, links=links)
+
+    def _recheck_archived(self, admission):
+        base, identity = admission["base"], admission["identity"]
+        links = self._lagging_links(base["binding"], base, admission["workers"], identity)
+        if any(link is not admission["links"][key] for key, link in links.items()):
+            raise web.HTTPConflict(text="Checkpoint helper connection changed during durable publication")
 
     async def _registration(self, socket, worker_id):
         """Bind a socket once. Legacy helpers prove their own nonempty scope."""
@@ -529,6 +579,9 @@ class CheckpointWorkers:
                 checkpoint = body.get("checkpoint")
                 identity = checkpoint_identity(checkpoint, service_id)
                 compact = "witness_reference" in body
+                archive = None
+                if "catchup_reference" in body and not compact:
+                    raise ValueError("Archived catch-up requires a compact witness reference")
                 package = checkpoint.get("package")
                 targets = body.get("targets")
                 if not isinstance(targets, list):
@@ -543,7 +596,10 @@ class CheckpointWorkers:
                     chunk_digest(reference["scope_digest"])
                     if reference["previous_digest"] != "":
                         chunk_digest(reference["previous_digest"])
-                    self._require_owner_only(binding)
+                    if "catchup_reference" in body:
+                        archive = self._archived_admission(binding, identity, reference, body["catchup_reference"])
+                    else:
+                        self._require_owner_only(binding)
                 elif not isinstance(package, dict):
                     raise ValueError("Signed scoped checkpoint package required")
                 self._check_head(identity)
@@ -565,7 +621,10 @@ class CheckpointWorkers:
                 if self.durable_witness:
                     try:
                         if compact:
-                            self._require_owner_only(binding)
+                            if archive:
+                                self._recheck_archived(archive)
+                            else:
+                                self._require_owner_only(binding)
                             await self.durable_witness.commit_reference(
                                 dict(identity, scope_digest=reference["scope_digest"]),
                                 reference["previous_digest"])
@@ -575,6 +634,12 @@ class CheckpointWorkers:
                         raise web.HTTPServiceUnavailable(text="Durable checkpoint witness unavailable")
                     if self.coordinator.preparation_binding(binding, self.coordinator.clock()) is None:
                         raise web.HTTPConflict(text="Checkpoint grant changed during durable publication")
+                if archive:
+                    anchor = self.durable_witness.head(service_id)
+                    if (not anchor or checkpoint_identity(anchor, service_id) != identity
+                            or anchor.get("scope_digest") != reference["scope_digest"]):
+                        raise web.HTTPConflict(text="Archived checkpoint witness changed during publication")
+                    self._recheck_archived(archive)
                 # The witness may have advanced to a head with no in-memory binding.
                 # Reconcile only after publishing its exact same-grant binding in
                 # this event-loop turn, with no intervening await.
@@ -588,8 +653,12 @@ class CheckpointWorkers:
                     else:
                         self.heads[service_id] = previous
                     raise web.HTTPConflict(text="Checkpoint grant changed during durable publication")
-                if compact:
-                    self._require_owner_only(binding)
+                if archive:
+                    self.archived_references[service_id] = archive
+                else:
+                    if compact:
+                        self._require_owner_only(binding)
+                    self.archived_references.pop(service_id, None)
                 for target in targets:
                     link = self.links.get((target["worker_id"], service_id))
                     if link and link["key"] == worker_identity(target):
@@ -602,7 +671,8 @@ class CheckpointWorkers:
                         self.collect_after_publication(target, binding, identity)
                 return web.json_response(dict(protocol=PROTOCOL, binding=binding,
                     checkpoint=identity, head=self.heads[service_id], acknowledgements=acknowledgements,
-                    owner_only_witness_reference=self.durable_witness is not None),
+                    owner_only_witness_reference=self.durable_witness is not None,
+                    archived_catchup_reference=self.durable_witness is not None),
                     headers={"Cache-Control": "no-store"})
             service_id = body.get("service_id")
             if not isinstance(service_id, str) or not service_id:

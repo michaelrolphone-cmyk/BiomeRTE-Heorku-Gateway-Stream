@@ -501,6 +501,91 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         await send(body, 409)
         self.assertEqual(2, witness.commit_reference.await_count)
 
+    async def test_archived_reference_requires_same_lagging_links_and_original_witness_base(self):
+        from unittest.mock import AsyncMock, Mock
+        base = dict(service_id="example", sequence=1, digest="a" * 64)
+        candidate = dict(base, sequence=2, digest="b" * 64)
+        scope = "c" * 64
+        witness = Mock()
+        anchor = dict(base)
+        witness.head.side_effect = lambda service: dict(anchor, scope_digest=scope, binding=None,
+                                                         boot_epoch=self.coordinator.boot_epoch)
+        async def commit(ref, previous):
+            anchor.update({k: ref[k] for k in base})
+        witness.commit_reference = AsyncMock(side_effect=commit)
+        self.helpers.durable_witness = witness
+        self.active()
+        await self.helper_socket(worker="pi", pull_catchup=True)
+        await self.helper_socket(worker="mac", pull_catchup=True)
+        standby = {"worker_id": "mac", "worker_incarnation": "boot1"}
+        archive = dict(archived=candidate, workers=[standby])
+        body = dict(self.replicate(candidate), witness_reference=dict(scope_digest=scope, previous_digest=base["digest"]),
+                    catchup_reference=archive)
+        async def send(request, status):
+            reply = await self.post("/api/service-checkpoints/replicate", request, True)
+            self.assertEqual(reply.status, status, await reply.text())
+            return await reply.json() if status == 200 else None
+        for invalid in (dict(archive, archived=base), dict(archive, workers=[]),
+                        dict(archive, workers=[standby, standby]), dict(archive, workers=[self.binding])):
+            await send(dict(body, catchup_reference=invalid), 400)
+        await send(dict(body, catchup_reference=dict(archive, workers=[dict(standby, worker_incarnation="old")])), 409)
+        await send(dict(body, witness_reference=dict(scope_digest=scope, previous_digest="f"*64)), 409)
+        peer = self.helpers.links[("mac", "example")]
+        peer["pull_catchup"] = False
+        await send(body, 409)
+        peer["pull_catchup"] = True
+        peer["legacy"] = True
+        await send(body, 409)
+        peer["legacy"] = False
+        peer["retained_head"] = base
+        await send(body, 409)
+        peer["retained_head"] = None
+        witness.commit_reference.assert_not_awaited()
+        first = await send(body, 200)
+        self.assertTrue(first["archived_catchup_reference"])
+        self.assertEqual(first["acknowledgements"], [])
+        await send(body, 200)  # A lost reply can retry the exact original reference.
+        await send(dict(body, witness_reference=dict(scope_digest=scope, previous_digest="f"*64)), 409)
+        peer["retained_head"] = base
+        await send(body, 409)
+        witness.commit_reference.assert_awaited_with(dict(candidate, scope_digest=scope), base["digest"])
+
+        # Even a late receipt for the pre-CAS base must force full publication
+        # if it arrives while competing with the owner's D1 round trip.
+        next_ref = dict(base, sequence=3, digest="d" * 64)
+        async def catches_up(ref, previous):
+            peer["retained_head"] = candidate
+            await commit(ref, previous)
+        witness.commit_reference.side_effect = catches_up
+        follow = dict(self.replicate(next_ref), witness_reference=dict(scope_digest=scope, previous_digest=candidate["digest"]),
+                      catchup_reference=dict(archived=next_ref, workers=[standby]))
+        await send(follow, 409)
+        self.assertNotEqual(self.helpers.heads["example"]["digest"], next_ref["digest"])
+
+    async def test_archived_reference_refuses_reconnected_peer_even_with_same_worker_incarnation(self):
+        from unittest.mock import AsyncMock, Mock
+        base = dict(service_id="example", sequence=1, digest="a" * 64)
+        target = dict(base, sequence=2, digest="b" * 64)
+        scope = "c" * 64
+        witness = Mock()
+        anchor = dict(base)
+        witness.head.side_effect = lambda service: dict(anchor, scope_digest=scope,
+                                                         boot_epoch=self.coordinator.boot_epoch, binding=None)
+        self.helpers.durable_witness = witness
+        self.active()
+        await self.helper_socket(worker="pi", pull_catchup=True)
+        original = await self.helper_socket(worker="mac", pull_catchup=True)
+        async def reconnect(ref, previous):
+            await original.close()
+            await self.helper_socket(worker="mac", pull_catchup=True)
+            anchor.update(target)
+        witness.commit_reference = AsyncMock(side_effect=reconnect)
+        body = dict(self.replicate(target), witness_reference=dict(scope_digest=scope, previous_digest=base["digest"]),
+                    catchup_reference=dict(archived=target, workers=[dict(worker_id="mac", worker_incarnation="boot1")]))
+        reply = await self.post("/api/service-checkpoints/replicate", body, True)
+        self.assertEqual(reply.status, 409, await reply.text())
+        witness.commit_reference.assert_awaited_once()
+
     async def test_durable_publication_preserves_active_binding_past_startup(self):
         case = self
 
