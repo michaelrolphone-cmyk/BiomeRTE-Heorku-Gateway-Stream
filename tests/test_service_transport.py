@@ -442,9 +442,26 @@ class ServiceTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await response.json())["acknowledgements"][0]["durable"])
         await self.helper_reply(helper, collection)
 
+    async def test_scoped_replica_negotiates_collection_of_witnessed_records(self):
+        helper = await self.helper_socket(scoped_checkpoint_gc=True)
+        body = self.replicate(targets=[dict(worker_id="mac", worker_incarnation="boot1")])
+        body["checkpoint"]["package"]["payload"] = {"state": {"records": []}}
+        task = asyncio.create_task(self.post("/api/service-checkpoints/replicate", body, True))
+        pending = await helper.receive_json(timeout=1)
+        self.assertEqual("checkpoint.put", pending["type"])
+        self.assertIsNone(self.helpers.head("example"))
+        await self.helper_reply(helper, pending)
+        notification = await helper.receive_json(timeout=1)
+        response = await asyncio.wait_for(task, 1)
+        self.assertEqual(200, response.status)
+        self.assertEqual("checkpoint.published", notification["type"])
+        self.assertEqual(self.helpers.head("example")["digest"], notification["checkpoint"]["digest"])
+        await self.helper_reply(helper, notification)
+
     async def test_checkpoint_replicates_to_standby_before_active_authority_exists(self):
         helper = await self.helper_socket()
         body = self.replicate(targets=[dict(worker_id="mac", worker_incarnation="boot1")])
+        body["checkpoint"]["package"]["payload"] = {"state": {"records": []}}
         task = asyncio.create_task(self.post("/api/service-checkpoints/replicate", body, True))
         request = await helper.receive_json(timeout=1)
         self.assertEqual("checkpoint.put", request["type"])
