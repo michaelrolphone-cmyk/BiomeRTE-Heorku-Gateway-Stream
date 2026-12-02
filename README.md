@@ -190,3 +190,15 @@ witness has no evidence that one surviving helper has the latest accepted state.
 Initial custody still requires the configured replicas or a separately verified
 quiesced migration from the old live authority. Do not manufacture an empty
 checkpoint, copy a stale helper head, or treat an unreachable peer as consent.
+
+## Workspace S3
+
+Standard path-style SigV4 clients use `https://<gateway>/s3` with signing
+region `us-east-1`. The Mac storage provider owns the bytes, verifies the
+original signed request, and also serves these buckets on the LAN. The gateway
+streams each HTTP exchange over its own outbound Mac data lane. Its dedicated
+uplink key is derived from the enrolled stream-router secret with the
+`workspace-s3-link-v1` purpose. Configure the Mac with the matching controller
+configuration. The health response reports `workspace_s3_connected`; signed
+requests receive S3 ServiceUnavailable when that link is offline. S3 traffic
+has a separate admission limit and data lanes from robot streams.
