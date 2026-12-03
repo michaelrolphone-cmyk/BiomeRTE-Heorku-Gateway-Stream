@@ -1,6 +1,7 @@
 """Stream the original signed S3 HTTP exchange over an outbound Mac data lane."""
 
 import asyncio
+import re
 import zlib
 from aiohttp.compression_utils import BrotliDecompressor
 from xml.etree import ElementTree
@@ -79,8 +80,26 @@ class WorkspaceIngress(Ingress):
     def mount(self, app):
         app.router.add_get("/internal/workspace-s3/link", self.bridge)
         app.router.add_get("/internal/workspace-s3/data/{id}", self.data)
+        app.router.add_route("*", "/", self.objects)
         app.router.add_route("*", "/s3", self.objects)
         app.router.add_route("*", "/s3/{tail:.*}", self.objects)
+
+    @web.middleware
+    async def signed_requests(self, request, handler):
+        # A bucket can share a name with a gateway route (e.g. /health).
+        # The credential scope selects S3; the workspace authenticates the raw request.
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("AWS4-HMAC-SHA256 ") and re.search(
+            r"(?:^|[ ,])Credential=[^,\s]+/s3/aws4_request(?:\s*,|$)", auth
+        ):
+            return await self.objects(request)
+        if request.query.get(
+            "X-Amz-Algorithm"
+        ) == "AWS4-HMAC-SHA256" and request.query.get("X-Amz-Credential", "").endswith(
+            "/s3/aws4_request"
+        ):
+            return await self.objects(request)
+        return await handler(request)
 
     async def objects(self, request):
         if (

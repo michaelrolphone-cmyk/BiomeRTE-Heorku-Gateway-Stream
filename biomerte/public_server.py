@@ -75,7 +75,7 @@ def application(config):
     owner=config.get('router_owner','hosted')
     if owner not in ('hosted','mac_bridge'):
         raise ValueError('Unknown native session owner')
-    app = web.Application(client_max_size=0, middlewares=[content_encoding], handler_args={'auto_decompress':False})
+    app = web.Application(client_max_size=0, middlewares=[workspace.signed_requests, content_encoding], handler_args={'auto_decompress':False})
     async def watch_capability_demand(app):
         task = asyncio.create_task(service_demand.watch(coordinator, services))
         try:
