@@ -43,3 +43,35 @@ class WorkspaceIngressTest(unittest.IsolatedAsyncioTestCase):
                     server.make_url(path), data=zipped, headers={"Content-Encoding": "gzip"}
                 ) as reply:
                     self.assertEqual(await reply.read(), want)
+
+    async def test_root_clients_receive_s3_xml_and_existing_routes_still_work(self):
+        app = application(
+            {
+                "inspect_url": "https://example.com/inspect",
+                "secrets": {"a" * 64: "s" * 40},
+            }
+        )
+        scope = "TEST/20261203/us-east-1/s3/aws4_request"
+        auth = {
+            "Authorization": "AWS4-HMAC-SHA256 Credential="
+            + scope
+            + ", SignedHeaders=host, Signature=abc"
+        }
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.get(server.make_url("/")) as reply:
+                self.assertEqual(reply.status, 403)
+                self.assertEqual(reply.content_type, "application/xml")
+            for path in ("/", "/documentation", "/health", "/api/key", "/s3/bucket"):
+                async with client.get(server.make_url(path), headers=auth) as reply:
+                    self.assertEqual(reply.status, 503)
+                    self.assertEqual(reply.content_type, "application/xml")
+            async with client.get(
+                server.make_url("/documentation/key"),
+                params={
+                    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+                    "X-Amz-Credential": scope,
+                },
+            ) as reply:
+                self.assertEqual(reply.status, 503)
+            async with client.get(server.make_url("/health")) as reply:
+                self.assertEqual((await reply.json())["state"], "ready")
