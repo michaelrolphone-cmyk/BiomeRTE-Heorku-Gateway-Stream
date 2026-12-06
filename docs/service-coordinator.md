@@ -132,8 +132,26 @@ are excluded from automatic catalog adoption until explicitly resolved through
 configure CAS. If the only returning replica contains an older spec and the newer
 replica remains offline, a memory-only authority cannot prove which version was
 last published. This is a declared limit, not silent rollback assurance.
-Removal is intentionally absent in this version; adding it requires durable
-tombstone distribution to avoid resurrection after restart.
+Workers retain manifests across restarts. The release owner can retire a dedicated
+single-resource physical authority through `service_retirements` in the deployed
+`controllers.json`. Each entry contains its complete canonical `manifest` and an
+`expected_checkpoint` with `sequence`, `digest`, and `scope_digest`.
+
+Before retiring a service, use the service owner's normal operations to drain the
+resource. Verify zero active leases, streams, guards, unsettled actions and pending
+activations at the same witnessed checkpoint on both hosts. Record that exact
+manifest and checkpoint in the owner-controlled release. The coordinator compares
+the pin with the durable witness while it holds the current witness epoch. Its
+status reports `retired` only on an exact match. A pending witness or conflicting
+checkpoint keeps the service unassigned and requires checking the retained
+evidence. Its scope remains reserved at ingress on every boot. A retired route
+returns HTTP 410 and the supervisors receive no placement assignment.
+
+To re-enroll the device, remove its entry in a subsequent owner-authorized
+release. The retained manifest, checkpoints and resource history allow the
+original authority to resume its ordinary placement, state restoration and real
+physical fencing sequence. Worker heartbeats and runtime configuration cannot
+undo a release-owned retirement.
 
 ## Effects, state and safe transfer
 

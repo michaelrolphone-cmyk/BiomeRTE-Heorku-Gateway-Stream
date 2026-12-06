@@ -83,6 +83,7 @@ class Coordinator:
         self.services = {}
         self.reserved_authorities = frozenset(reserved_authorities)
         self.checkpoint_head = checkpoint_head
+        self.retirement_witness_head = None
         # The authority transport supplies a pure local liveness observation.
         self.preparation_connected = None
         self.authority_transport_status = None
@@ -207,6 +208,44 @@ class Coordinator:
                     last_seen=now, reason="waiting_for_prepared_worker",
                     conflicting_revisions=set(), configured=False)
 
+    def retire_manifest(self, manifest, expected_checkpoint):
+        """Install an immutable placement policy from the owner release, before serving workers."""
+        manifest = self._manifest(manifest)
+        scope = manifest.get("authority") or {}
+        if (not manifest.get("activation") or manifest["state_policy"] != "externally_managed"
+                or manifest["effect_policy"] != "externally_fenced" or scope.get("kind", "resource") != "resource"
+                or len(scope.get("providers", [])) != 1 or len(scope.get("resources", [])) != 1):
+            raise ValueError("Retirement requires a dedicated single-resource physical authority")
+        if (not isinstance(expected_checkpoint, dict) or set(expected_checkpoint) != {"sequence", "digest", "scope_digest"}
+                or type(expected_checkpoint["sequence"]) is not int or expected_checkpoint["sequence"] < 0
+                or any(not isinstance(expected_checkpoint[key], str) or not REVISION.fullmatch(expected_checkpoint[key])
+                       for key in ("digest", "scope_digest"))):
+            raise ValueError("Retirement requires the exact durable checkpoint reference")
+        item = self.services.get(manifest["id"])
+        if (self.timer_running or item and (item["grant"] or item["candidates"]
+                or item["manifest"]["revision"] != manifest["revision"]
+                or item.get("retirement_checkpoint", expected_checkpoint) != expected_checkpoint)):
+            raise Conflict("Retirement must be configured at startup for the exact manifest and checkpoint")
+        self.configure(manifest)
+        item = self.services[manifest["id"]]
+        item["retirement_checkpoint"] = dict(expected_checkpoint)
+        self._reconcile(manifest["id"], item, self.clock())
+
+    def retirement_state(self, service_id):
+        # Only a currently leased durable witness can confirm the retained head.
+        # An in-memory publication or a worker heartbeat cannot establish retirement.
+        item = self.services.get(service_id)
+        if item is None or "retirement_checkpoint" not in item:
+            return None
+        if (not self.witness_deadline or self.clock() >= self.witness_deadline() or not self.retirement_witness_head):
+            return "retirement_waiting_for_witness"
+        expected = item["retirement_checkpoint"]
+        head = self.retirement_witness_head(service_id)
+        if (not head or head.get("service_id") != service_id or
+                any(head.get(key) != value for key, value in expected.items())):
+            return "retirement_checkpoint_conflict"
+        return "retired"
+
     def configure(self, manifest, expected_revision=None):
         """Explicit CAS for a rollout; stale worker heartbeats cannot change it."""
         manifest = self._manifest(manifest)
@@ -220,6 +259,8 @@ class Coordinator:
         elif item.get("conflicting_revisions") and expected_revision != item["manifest"]["revision"]:
             raise Conflict("replica conflict requires an explicit expected_revision")
         if item["manifest"]["revision"] != manifest["revision"]:
+            if "retirement_checkpoint" in item:
+                raise Conflict("The owner release has retired this exact service placement")
             if expected_revision != item["manifest"]["revision"]:
                 raise Conflict("expected_revision must match the current manifest")
             if item["grant"]:
@@ -392,6 +433,9 @@ class Coordinator:
         ttl = manifest.get("worker_ttl_s", 10)
         item["candidates"] = {key: value for key, value in item["candidates"].items()
                               if now - value["seen"] < ttl}
+        if "retirement_checkpoint" in item:
+            item["reason"] = self.retirement_state(service_id)
+            return
         grant = item["grant"]
         durable_limit = self.witness_deadline() if self.witness_deadline else None
         if grant and durable_limit is not None:
@@ -602,6 +646,11 @@ class Coordinator:
     def _summary(self, service_id, item, now):
         grant = item["grant"]
         observation = {}
+        placement_state = item["reason"]
+        if "retirement_checkpoint" in item:
+            expected = item["retirement_checkpoint"]
+            observation["retirement_checkpoint"] = dict(expected)
+            placement_state = self.retirement_state(service_id)
         if item["manifest"].get("capability_lease"):
             sample = item.get("demand")
             current = sample and sample[0] == item["manifest"]["revision"]
@@ -615,7 +664,7 @@ class Coordinator:
             observation["capability_demand"] = dict(state=state, fresh_for_s=remaining)
         return dict(**observation, service_id=service_id,
             manifest_revision=item["manifest"]["revision"],
-            state=item["reason"],
+            state=placement_state,
             conflicting_revisions=sorted(item.get("conflicting_revisions", ())),
             desired_manifest=(None if item.get("conflicting_revisions")
                               else item["manifest"]),
