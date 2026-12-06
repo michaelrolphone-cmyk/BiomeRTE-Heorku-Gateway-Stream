@@ -56,6 +56,14 @@ def application(config):
             config.get("durable_witness_secret", ""),
             witness_id=config.get("durable_witness_id", "biomerte-services"),
             lease_s=config.get("durable_witness_lease_s", 120))
+        coordinator.retirement_witness_head = durable.head
+    retirements = config.get('service_retirements', [])
+    if not isinstance(retirements, list):
+        raise ValueError('Expected a list of release-owned service retirements')
+    for record in retirements:
+        if not isinstance(record, dict) or set(record) != {'manifest', 'expected_checkpoint'}:
+            raise ValueError('Retirement requires the exact manifest and witnessed checkpoint')
+        coordinator.retire_manifest(record['manifest'], record['expected_checkpoint'])
     checkpoints = CheckpointWorkers(coordinator, durable_witness=durable)
     authorities = Authorities(secrets, services=services)
     loop=asyncio.get_running_loop()

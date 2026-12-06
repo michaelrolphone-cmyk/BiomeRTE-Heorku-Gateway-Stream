@@ -215,7 +215,12 @@ class ServiceAuthorities:
                 self._detach_requests(link)
         return socket
 
+    def require_live_placement(self, service_id):
+        if self.coordinator.retirement_state(service_id) == "retired":
+            raise web.HTTPGone(text="Service placement retired by owner")
+
     async def rpc(self, service_id, payload, *, preparation=False):
+        self.require_live_placement(service_id)
         link = self.links.get(service_id)
         if not link or link["socket"].closed:
             raise web.HTTPServiceUnavailable(text="Authority socket not connected")
@@ -269,6 +274,7 @@ class ServiceAuthorities:
         if not found:
             self._unknown()
         service_id, scope = found
+        self.require_live_placement(service_id)
         preparation = "provider" in value
         grant = self.coordinator.current_grant(service_id, preparation=preparation)
         link = self.links.get(service_id)

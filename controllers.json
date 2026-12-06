@@ -5,5 +5,90 @@
   ],
   "inspect_url": "https://biomerte-controller.cantikash.chatgpt.site/api/stream/inspect",
   "rover_authority": "217339021b2b3d61b16660da5562889be8e57e0636bdd9a5d129e3570c67ae4b",
-  "router_owner": "mac_bridge"
+  "router_owner": "mac_bridge",
+  "service_retirements": [
+    {
+      "manifest": {
+        "activation": {
+          "binding": "relay6ch-authority",
+          "protocol": "biomerte-service-adapter/1"
+        },
+        "authority": {
+          "id": "9651e4d53733a9ccd5834743ec065b5c8afa04a608393e84b9253976c86b9d04",
+          "providers": [
+            "62635dec6c6c5da4e5f250cab7288e4c8cb6027f0bcbeba87d396dec20835055"
+          ],
+          "resources": [
+            "relay6ch.30eda0d95f24"
+          ]
+        },
+        "command": [
+          "--role",
+          "authority",
+          "--config",
+          "/config/service.json"
+        ],
+        "effect_policy": "externally_fenced",
+        "fence_hook": {
+          "timeout_s": 20,
+          "token_file": "/config/relay6ch-helper.key",
+          "url": "https://biomerte-relay-state:8870/fence"
+        },
+        "health": {
+          "command": [
+            "python",
+            "-c",
+            "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8871/health',timeout=12).read()"
+          ],
+          "interval_s": 5,
+          "retries": 2,
+          "timeout_s": 15
+        },
+        "id": "relay6ch-authority",
+        "images": {
+          "linux/arm/v7": "127.0.0.1:51873/qualified/service-authority@sha256:b61b5f60ef66754f16f902fed0664e8e091f219863ea022d7f28b44847614c47",
+          "linux/arm64": "127.0.0.1:51873/qualified/service-authority@sha256:bb6fd2da38da95e8356f3afe892f66bc3a747d0dbaa05e79eef71212726e1c7b"
+        },
+        "lease_ttl_s": 20,
+        "log_max_files": 3,
+        "log_max_size": "8m",
+        "mounts": [
+          {
+            "binding": "relay6ch-private",
+            "read_only": true,
+            "role": "private",
+            "target": "/config"
+          },
+          {
+            "binding": "relay6ch-state",
+            "read_only": false,
+            "role": "state",
+            "target": "/state"
+          }
+        ],
+        "network": "biomerte-services",
+        "preferred_workers": [
+          "217339021b2b3d61b16660da5562889be8e57e0636bdd9a5d129e3570c67ae4b",
+          "687eda586198b9e7c2bdad0c6f69731b63552e6a650e6514c663f3d472c8f714"
+        ],
+        "readiness": [
+          {
+            "status": 200,
+            "timeout_s": 5,
+            "url": "https://biomerte-relay-state:8870/health"
+          }
+        ],
+        "revision": "9f58fd890cba3f1c1dd71c301f1760cf627e4eb4987ae6c00d3f77d718426864",
+        "startup_grace_s": 300,
+        "state_policy": "externally_managed",
+        "wait_for_external_fence": true,
+        "worker_ttl_s": 10
+      },
+      "expected_checkpoint": {
+        "digest": "55b3ef8d8f9e5f419b109bb5bc20c81155c7aa6407cec5df34b16d2530a1e6cb",
+        "scope_digest": "ac425c954f0be43f9d5c97a53b6add4c64ce31f9269887e644eaf3c520696ac9",
+        "sequence": 4438
+      }
+    }
+  ]
 }
