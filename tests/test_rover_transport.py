@@ -36,6 +36,10 @@ class ReverseTransportTests(unittest.IsolatedAsyncioTestCase):
    return web.json_response({'id':value['session'],'authority':'owner','state':'open'})
   local.router.add_post('/internal/stream/inspect',inspect)
   local.router.add_post('/api/map/snapshot',snapshot)
+  async def local_map(request):
+   self.assertEqual('Bearer '+derived(self.secret,'rover-site'),request.headers['Authorization'])
+   return web.json_response({'pinned':await request.json(),'points':[[1,2,3]]})
+  local.router.add_post('/api/local-map',local_map)
   async def video(request):return web.json_response({'received':len(await request.read())})
   local.router.add_post('/api/video',video)
   local.router.add_get('/api/state',state);local.router.add_post('/api/controls',stop)
@@ -82,6 +86,14 @@ class ReverseTransportTests(unittest.IsolatedAsyncioTestCase):
    self.assertTrue(result['complete']);self.assertEqual(10000,len(result['entities']))
   async with self.client.get(self.public+'/api/state') as r:self.assertEqual(200,r.status)
   self.assertIsNotNone(self.ingress.link)
+ async def test_local_map_page_is_forwarded_under_site_authority(self):
+  page={'robot_id':'rover','world_id':'shared-room','map_id':'local-scan',
+        'revision':2189,'cursor':'2189/1000','limit':1000}
+  async with self.client.post(self.public+'/api/local-map',json=page) as response:
+   self.assertEqual(200,response.status)
+   self.assertEqual({'pinned':page,'points':[[1,2,3]]},await response.json())
+  async with self.client.post(self.public+'/api/local-map',json=page,headers={'Authorization':'invalid'}) as response:
+   self.assertEqual(401,response.status)
  async def test_authoritative_inspection_uses_private_peer_and_fails_closed(self):
   value=await self.ingress.inspect('owner','session')
   self.assertEqual('open',value['state'])
