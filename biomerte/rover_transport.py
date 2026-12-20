@@ -275,6 +275,13 @@ class _PublicVision:
 
 
 class Ingress:
+    body_limit = 0
+    disconnected = 'Rover service disconnected'
+
+    @staticmethod
+    def response_headers(metadata):
+        return {'Content-Type':'application/json', 'Cache-Control':'no-store'}
+
     def __init__(self, secret, limit=32):
         self.key = derived(secret, 'rover-link')
         self.site_token = derived(secret, 'rover-site')
@@ -351,8 +358,12 @@ class Ingress:
                         '/api/live/vision', '/api/live/map', '/api/live/control',
                         '/api/live/spider', '/api/live/spider-control'):
             raise web.HTTPNotFound()
+        return await self.forward_http(request)
+
+    async def forward_http(self, request):
+        path = request.path
         if self.link is None or self.link.closed:
-            raise web.HTTPServiceUnavailable(text='Rover service disconnected')
+            raise web.HTTPServiceUnavailable(text=self.disconnected)
         if self.full():
             raise web.HTTPTooManyRequests()
         identity = uuid.uuid4().hex
@@ -364,17 +375,20 @@ class Ingress:
         if request.method not in ('GET', 'POST'):
             raise web.HTTPMethodNotAllowed(request.method, ('GET', 'POST'))
         # Authenticated requests are not subject to an application byte quota.
-        body = await request.clone(client_max_size=0).read()
+        body = await request.clone(client_max_size=self.body_limit).read()
+        link = self.link
+        if link is None or link.closed:
+            raise web.HTTPServiceUnavailable()
         self.lanes[identity] = future
         finished = None
         upstream = None
         try:
-            await self.link.send_json({'type':'request', 'id':identity, 'path':path,
+            await link.send_json({'type':'request', 'id':identity, 'path':path,
                                       'method':request.method, 'body':body.decode()})
             upstream, finished = await asyncio.wait_for(future, 15)
             metadata = await upstream.receive_json(timeout=15)
-            response = web.StreamResponse(status=metadata['status'], headers={
-                'Content-Type':'application/json', 'Cache-Control':'no-store'})
+            response = web.StreamResponse(status=metadata['status'],
+                                          headers=self.response_headers(metadata))
             await response.prepare(request)
             async for message in upstream:
                 if message.type == WSMsgType.BINARY:
@@ -391,8 +405,8 @@ class Ingress:
                 finished.set_result(None)
             if upstream is not None:
                 await upstream.close()
-            if self.link is not None and not self.link.closed:
-                await self.link.send_json({'type':'cancel', 'id':identity})
+            if self.link is link and not link.closed:
+                await link.send_json({'type':'cancel', 'id':identity})
 
     async def native(self, request):
         authorization = request.headers.get('Authorization', '')
@@ -485,6 +499,9 @@ class Ingress:
 
 
 class Outbound:
+    bridge_path = '/rover/bridge'
+    operations = ('open', 'request', 'inspect', 'native_open')
+
     def __init__(self, public, local, secret, native_router=None, *, shared_site_vision=False):
         self.public = public.rstrip('/')
         self.local = local.rstrip('/')
@@ -566,7 +583,7 @@ class Outbound:
         async with ClientSession() as session:
             while True:
                 try:
-                    async with session.ws_connect(self.public + '/rover/bridge',
+                    async with session.ws_connect(self.public + self.bridge_path,
                         headers=self.headers, heartbeat=15, max_msg_size=0) as link:
                         async for message in link:
                             if message.type != WSMsgType.TEXT:
@@ -577,7 +594,7 @@ class Outbound:
                                 task = self.tasks.pop(identity, None)
                                 if task:
                                     task.cancel()
-                            elif value['type'] in ('open', 'request', 'inspect', 'native_open'):
+                            elif value['type'] in self.operations:
                                 if len(self.tasks) >= 32 or identity in self.tasks:
                                     continue
                                 coroutine = (self.open_native(session, value)
