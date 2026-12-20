@@ -4,6 +4,7 @@ import signal
 from aiohttp import ClientSession, web, WSMsgType
 from .stream_router import Router, _inspect, service_routes
 from .rover_transport import Ingress
+from .room_transport import RoomIngress
 from .s3_ingress import WorkspaceIngress, content_encoding
 from .authority_transport import Authorities
 from .service_coordinator import Coordinator
@@ -39,6 +40,7 @@ def application(config):
     if not inspect.startswith('https://'):
         raise ValueError('Authenticated HTTPS stream.inspect URL required')
     ingress = Ingress(next(iter(secrets.values())))
+    room = RoomIngress(next(iter(secrets.values())))
     workspace = WorkspaceIngress(next(iter(secrets.values())))
     coordinator = Coordinator(
         config.get('service_coordinator_secret', next(iter(secrets.values()))),
@@ -131,6 +133,7 @@ def application(config):
     services.mount(app)
     checkpoints.mount(app)
     workspace.mount(app)
+    room.mount(app)
     ingress.mount(app)
     authorities.mount(app)
     app.router.add_get('/{session:[a-f0-9]{32}}/{lane:[a-z_]+}', stream)
@@ -141,6 +144,8 @@ def application(config):
                 await durable.session.close()
         uplink = ingress.link
         closes = [authorities.close(), services.close(), checkpoints.close()]
+        if room.link is not None:
+            closes.append(room.link.close(code=1001, message=b'Gateway stopped'))
         if workspace.link is not None:
             closes.append(workspace.link.close(code=1001, message=b'Gateway stopped'))
         if uplink is not None:
