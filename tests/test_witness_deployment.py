@@ -43,6 +43,21 @@ class WitnessDeploymentTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("durable_witness_") for key in result))
         self.assertEqual({"a" * 64: PARENT}, result["secrets"])
 
+    def test_controller_release_catalog_belongs_to_its_native_installation(self):
+        deployed = build_config(self.environ)
+        spec, = [m for m in deployed["service_manifests"] if m["id"] == "site-controller-runtime"]
+        aliases = spec["authority"]["controller_aliases"]
+        self.assertEqual(set(deployed["secrets"]), set(aliases))
+        same = build_config(dict(self.environ, CONTROLLER_NODE_IDS=",".join(reversed(aliases))))
+        self.assertIn(spec, same["service_manifests"])
+        separate = build_config(dict(self.environ, CONTROLLER_NODE_ID="a" * 64))
+        self.assertNotIn(spec, separate["service_manifests"])
+        partial = build_config(dict(self.environ, CONTROLLER_NODE_ID=aliases[0]))
+        self.assertIn(spec, partial["service_manifests"])
+        from biomerte.service_coordinator import Coordinator
+        with self.assertRaisesRegex(ValueError, "controller aliases"):
+            Coordinator("test", reserved_authorities=partial["secrets"]).configure(spec)
+
     def test_gateway_provenance_uses_runtime_or_slug_build_commit(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         commit = "a" * 40
