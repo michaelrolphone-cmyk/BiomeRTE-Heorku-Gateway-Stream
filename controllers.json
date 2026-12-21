@@ -6,6 +6,89 @@
   "inspect_url": "https://biomerte-controller.cantikash.chatgpt.site/api/stream/inspect",
   "rover_authority": "217339021b2b3d61b16660da5562889be8e57e0636bdd9a5d129e3570c67ae4b",
   "router_owner": "mac_bridge",
+  "service_manifests": [
+    {
+      "activation": {
+        "binding": "site-controller-runtime",
+        "protocol": "biomerte-service-adapter/1"
+      },
+      "authority": {
+        "controller_aliases": [
+          "217339021b2b3d61b16660da5562889be8e57e0636bdd9a5d129e3570c67ae4b",
+          "687eda586198b9e7c2bdad0c6f69731b63552e6a650e6514c663f3d472c8f714"
+        ],
+        "id": "ab83ff35d44e424652a874572a56eb246a68bc3649851127ab024375fed1cf73",
+        "kind": "controller",
+        "providers": [],
+        "resources": []
+      },
+      "command": [
+        "--role",
+        "authority",
+        "--config",
+        "/config/service.json"
+      ],
+      "effect_policy": "externally_fenced",
+      "environment": {
+        "BIOME_SITE_ROLLBACK_JOURNAL": "0",
+        "PYTHONFAULTHANDLER": "1"
+      },
+      "fence_hook": {
+        "timeout_s": 240,
+        "token_file": "/config/controller-helper.key",
+        "url": "https://biomerte-controller-state:8870/fence"
+      },
+      "health": {
+        "command": [
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8871/health',timeout=12).read()"
+        ],
+        "interval_s": 5,
+        "retries": 6,
+        "timeout_s": 15
+      },
+      "id": "site-controller-runtime",
+      "images": {
+        "linux/arm/v7": "127.0.0.1:51873/qualified/service-authority@sha256:0278fd29799c1e24ca2936b0ea556f5f48957b514484404818d4d00513b5d8d3",
+        "linux/arm64": "127.0.0.1:51873/qualified/service-authority@sha256:cd37b9b49089e02c5fff3855468c8d81748ccb3294b4e752a6da4e62e3b44c87"
+      },
+      "lease_ttl_s": 20,
+      "log_max_files": 3,
+      "log_max_size": "8m",
+      "mounts": [
+        {
+          "binding": "controller-private",
+          "read_only": true,
+          "role": "private",
+          "target": "/config"
+        },
+        {
+          "binding": "controller-state",
+          "read_only": false,
+          "role": "state",
+          "target": "/state"
+        }
+      ],
+      "network": "biomerte-services",
+      "preferred_workers": [
+        "217339021b2b3d61b16660da5562889be8e57e0636bdd9a5d129e3570c67ae4b",
+        "687eda586198b9e7c2bdad0c6f69731b63552e6a650e6514c663f3d472c8f714"
+      ],
+      "readiness": [
+        {
+          "status": 200,
+          "timeout_s": 5,
+          "url": "https://biomerte-controller-state:8870/health"
+        }
+      ],
+      "restart_policy": "no",
+      "revision": "7df824353b48bd3fcdc0af819f67188a8c15c596b4d348080018fb6bbb690642",
+      "startup_grace_s": 240,
+      "state_policy": "externally_managed",
+      "worker_ttl_s": 10
+    }
+  ],
   "service_retirements": [
     {
       "manifest": {

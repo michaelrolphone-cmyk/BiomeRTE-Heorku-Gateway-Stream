@@ -30,11 +30,19 @@ def build_config(environ=None, *, deployment_dir=None):
         raise ValueError('Expected controller authority fingerprints')
     witness = deployment_witness_config(env, coordinator_key(secret),
         directory / FILE_NAME, parent_secret=secret)
+    manifests = deployment.get('service_manifests', [])
+    # A separate installation may override the entire native controller set.
+    # Do not reserve the release site's controller there. Partial overlap must
+    # still pass the coordinator's exact alias validation or fail closed.
+    if set(nodes).isdisjoint(deployment['authorities']):
+        manifests = [m for m in manifests
+                     if (m.get('authority') or {}).get('kind') != 'controller'
+                     or set(m['authority'].get('controller_aliases', [])) != set(deployment['authorities'])]
     return dict(witness, **{'listen':'0.0.0.0', 'port':int(env.get('PORT','8751')),
         'heroku_gateway':{'commit':source_version,
                           'image_digest':env.get('HEROKU_IMAGE_DIGEST') or env.get('BIOME_IMAGE_DIGEST')},
         'secrets':{node:secret for node in nodes},
-        'service_manifests':deployment.get('service_manifests', []),
+        'service_manifests':manifests,
         'service_retirements':deployment.get('service_retirements', []),
         'rover_authority':deployment.get('rover_authority'),
         'router_owner':env.get('STREAM_ROUTER_OWNER') or deployment.get('router_owner','hosted'),

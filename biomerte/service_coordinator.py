@@ -206,7 +206,8 @@ class Coordinator:
     def _new_service(self, manifest, now):
         return dict(manifest=manifest, candidates={}, grant=None,
                     last_seen=now, reason="waiting_for_prepared_worker",
-                    conflicting_revisions=set(), configured=False)
+                    conflicting_revisions=set(), configured=False,
+                    established_revision=None)
 
     def retire_manifest(self, manifest, expected_checkpoint):
         """Install an immutable placement policy from the owner release, before serving workers."""
@@ -579,8 +580,13 @@ class Coordinator:
                     item = self._new_service(manifest, now)
                     self.services[service_id] = item
                 if item["manifest"]["revision"] != manifest["revision"]:
-                    item["last_seen"] = now
-                    if not item.get("configured"):
+                    # A returning worker cannot veto a revision already served
+                    # in this boot. Withdraw its old eligibility immediately,
+                    # including when the worker reporting drift is the owner.
+                    item["candidates"].pop((worker, incarnation), None)
+                    if (not item["configured"] and
+                            item["established_revision"] != item["manifest"]["revision"]):
+                        item["last_seen"] = now
                         item["conflicting_revisions"].update(
                             (item["manifest"]["revision"], manifest["revision"]))
                     raise Conflict("manifest_conflict: configure with expected_revision")
@@ -609,6 +615,12 @@ class Coordinator:
                     if self._fence_ready(item, candidate, grant):
                         grant["fence_ack"] = candidate.get("fence_ack") or grant.get("fence_ack")
                 self._reconcile(service_id, item, now)
+                # Only the exact live holder after preparation, fencing and
+                # health checks can settle discovery. This is not permission
+                # to overwrite another worker's catalog (explicit CAS only).
+                if (matched and grant is item["grant"] and not grant["draining"]
+                        and item["reason"] == "active"):
+                    item["established_revision"] = manifest["revision"]
             except (ValueError, TypeError) as error:
                 errors[service_id or "invalid_service_" + str(len(errors))] = str(error)
         assignments = []

@@ -58,6 +58,28 @@ logical scopes immediately after a gateway restart. Replicated supervisor
 manifests still supply candidates. Reserving scopes prevents a known service
 from being mistaken for an unmanaged native resource when its hosts are absent.
 
+The release declares the exact `site-controller-runtime` manifest for both
+architectures. Prepare both images and update this entry with each controller
+rollout, including rollbacks. A live `configure` with `expected_revision`
+selects a revision for the current gateway process only. A restart reloads
+the release catalog. A returning worker receives the selected manifest and
+must prepare its image before placement. Selection grants no checkpoint
+custody or permission to serve.
+
+For services without a release declaration, competing manifests before a
+healthy owner confirms its grant require explicit resolution. Once confirmed,
+a different heartbeat withdraws only that worker incarnation's eligibility.
+The established revision stays local to this gateway boot and never appears
+in `configured_revisions`. A valid operator rollout can still replace it.
+If the owner itself reports drift, its grant drains normally.
+
+For a blocked older gateway, compare the authenticated coordinator status with
+the validated current runner catalog and the intended deployment. After
+confirming the exact manifest, use `configure` with the current
+`expected_revision`, even when reselecting the same revision. Verify the
+witness, active owner, checkpoint progress and an ordinary command. Never
+select a revision by arrival order, digest order or peer absence.
+
 ## Activation ordering
 
 1. A prepared image and eligible supervisor can receive a provisional placement.
