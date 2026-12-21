@@ -1,12 +1,14 @@
 import asyncio
 import copy
+import json
+from pathlib import Path
 from unittest import mock
 import unittest
 
 from aiohttp import ClientSession, web
 
 from biomerte.service_coordinator import (
-    Conflict, Coordinator, coordinator_key, manifest_revision)
+    Conflict, Coordinator, coordinator_key, grant_binding, manifest_revision)
 
 
 class Clock:
@@ -319,6 +321,91 @@ class CoordinatorTests(unittest.TestCase):
         result = heartbeat(self.coordinator, self.spec, "pi")
         self.assertEqual([], result["statuses"]["example"]["conflicting_revisions"])
         self.assertEqual({"example": changed["revision"]}, result["configured_revisions"])
+
+    def test_confirmed_owner_survives_repeated_drift_and_peer_removal(self):
+        grant = self.ready("mac")
+        changed = manifest(command=["different"])
+        for n in range(6):
+            self.clock.advance(3)
+            ok = heartbeat(self.coordinator, self.spec, grant=grant, healthy=True)
+            self.assertEqual("active", ok["assignments"][0]["state"])
+            if n % 2 == 0:
+                bad = heartbeat(self.coordinator, changed, "pi", str(n))
+                self.assertIn("manifest_conflict", bad["errors"]["example"])
+                self.assertFalse(bad["assignments"])
+                self.assertFalse(bad["configured_revisions"])
+                self.assertFalse(bad["statuses"]["example"]["conflicting_revisions"])
+            self.assertTrue(self.coordinator.validate(grant)["valid"])
+        self.assertEqual([self.spec], self.coordinator.catalog()["manifests"])
+        # Explicit deployment still supersedes discovery and drains the old grant.
+        self.coordinator.configure(changed, expected_revision=self.spec["revision"])
+        self.assertFalse(self.coordinator.validate(grant)["valid"])
+
+    def test_drift_withdraws_old_eligibility_and_never_extends_lease(self):
+        grant = self.ready("mac")
+        heartbeat(self.coordinator, self.spec, grant=grant, healthy=True)
+        self.clock.advance(2)
+        heartbeat(self.coordinator, self.spec, "pi")
+        heartbeat(self.coordinator, manifest(command=["drift"]), "pi")
+        self.clock.advance(3)
+        status = self.coordinator.status()["services"]["example"]
+        self.assertIsNone(status["owner"])
+        self.assertFalse(self.coordinator.validate(grant)["valid"])
+        self.assertEqual("pi", heartbeat(self.coordinator, self.spec, "pi")
+                         ["assignments"][0]["worker_id"])
+
+    def test_holder_reporting_wrong_revision_loses_own_grant(self):
+        grant = self.ready("mac")
+        heartbeat(self.coordinator, self.spec, grant=grant, healthy=True)
+        result = heartbeat(self.coordinator, manifest(command=["drift"]), grant=grant)
+        self.assertFalse(result["assignments"])
+        self.assertFalse(self.coordinator.validate(grant)["valid"])
+        self.assertTrue(result["statuses"]["example"]["owner"]["draining"])
+
+    def test_release_controller_survives_stale_first_boot_and_late_rejoins(self):
+        config = json.loads((Path(__file__).resolve().parents[1] / "controllers.json").read_text())
+        spec, = [s for s in config["service_manifests"] if s["id"] == "site-controller-runtime"]
+        sid = spec["id"]
+        mac, pi = spec["preferred_workers"]
+        self.assertEqual(set(config["authorities"]), {mac, pi})
+        stale = dict(spec, command=["obsolete"])
+        stale["revision"] = manifest_revision(stale)
+        c = Coordinator("test", clock=self.clock, reserved_authorities=config["authorities"])
+        c.configure(spec)
+        def send(worker, value, **fields):
+            platform = "linux/arm/v7" if worker == pi else "linux/arm64"
+            return heartbeat(c, value, worker, platform=platform,
+                             image_ref=value["images"][platform], **fields)
+        early = send(pi, stale)
+        self.assertFalse(early["assignments"])
+        self.assertEqual({sid: spec["revision"]}, early["configured_revisions"])
+        self.assertEqual([spec], early["manifests"])
+        self.assertFalse(send(mac, spec)["assignments"])
+        self.clock.advance(c.max_lease_ttl_s)
+        grant = send(mac, spec)["assignments"][0]
+        binding = grant_binding(grant)
+        self.assertFalse(c.validate(binding)["valid"])
+        proof = dict(protocol=spec["activation"]["protocol"], binding=binding,
+                     checkpoint="e"*64, fresh=True, custody_complete=True, ready=True)
+        ack = dict(binding=binding, grant_token=grant["grant_token"],
+                   boot_epoch=c.boot_epoch, checkpoint=proof["checkpoint"], fenced=True)
+        fields = dict(grant=grant, healthy=True, state_ready=True, state_proof=proof, fence_ack=ack)
+        # A configured revision cannot replace the exact published baseline.
+        send(mac, spec, **fields)
+        self.assertFalse(c.validate(binding)["valid"])
+        c.checkpoint_head = lambda _: dict(boot_epoch=c.boot_epoch, binding=binding,
+                                          sequence=1, digest=proof["checkpoint"])
+        for _ in range(4):
+            self.assertEqual("active", send(mac, spec, **fields)["statuses"][sid]["state"])
+            self.assertFalse(send(pi, stale)["assignments"])
+            self.assertTrue(c.validate(binding)["valid"])
+            self.clock.advance(6)
+        self.assertFalse(send(pi, spec)["assignments"])
+        self.clock.advance(spec["lease_ttl_s"])
+        next_grant = send(pi, spec)["assignments"][0]
+        self.assertFalse(c.validate(binding)["valid"])
+        self.assertNotEqual(grant["grant_token"], next_grant["grant_token"])
+        self.assertFalse(c.validate(grant_binding(next_grant))["valid"])
 
     def test_max_lease_bound_and_idle_retention(self):
         with self.assertRaises(ValueError):
